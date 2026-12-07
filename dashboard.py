@@ -1098,7 +1098,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .emoji-pick-btn{ width:44px; height:44px; flex-shrink:0; border-radius:6px; border:1px solid var(--line); background:var(--surface-2); cursor:pointer; font-size:18px; display:flex; align-items:center; justify-content:center; transition:border-color .18s ease; }
   .emoji-pick-btn:hover{ border-color:var(--line-2); }
   .emoji-pick-btn img{ width:20px; height:20px; }
-  .emoji-popover{ position:fixed; z-index:300; width:290px; max-height:340px; overflow-y:auto; background:var(--surface); border:1px solid var(--line-2); border-radius:10px; box-shadow:var(--shadow-lg); padding:14px; display:none; }
+  .emoji-popover{ position:fixed; z-index:300; width:290px; max-height:340px; overflow-y:auto; background:var(--surface); border:1px solid var(--line-2); border-radius:10px; box-shadow:var(--shadow-lg); padding:14px; display:none; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; touch-action:pan-y; }
   .emoji-popover.open{ display:block; }
   .emoji-popover h6{ font-size:10.5px; text-transform:uppercase; letter-spacing:0.07em; color:var(--muted-2); font-weight:600; margin:12px 0 8px; }
   .emoji-popover h6:first-child{ margin-top:0; }
@@ -1283,7 +1283,11 @@ function _ensureEmojiPopover() {
       _emojiPopover.classList.remove('open');
     }
   });
-  window.addEventListener('scroll', () => _emojiPopover.classList.remove('open'), true);
+  // Tutup saat halaman di-scroll, tapi JANGAN kalau yang di-scroll itu popover emoji sendiri
+  window.addEventListener('scroll', (e) => {
+    if (_emojiPopover.contains(e.target)) return;
+    _emojiPopover.classList.remove('open');
+  }, true);
   return _emojiPopover;
 }
 
