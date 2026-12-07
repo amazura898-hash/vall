@@ -303,6 +303,8 @@ def _init_guild(gc: dict):
     gc["verification"].setdefault("message_id",         None)
     gc["verification"].setdefault("panel_message",      "Click **Verify** below — I'll DM you a short captcha to unlock the rest of the server. Make sure your DMs are open!")
     gc["verification"].setdefault("result_message",     "Thanks for verifying — enjoy your stay!")
+    gc["verification"].setdefault("panel_title",        None)   # None = default "Verification Required"
+    gc["verification"].setdefault("panel_channel_id",   None)   # channel the live panel message actually sits in
     gc.setdefault("ticket", {"panels": {}})
     gc["ticket"].setdefault("panels", {})
     # Migrate the old ticket structure (single-config, panels as a list) to the multi-panel dict.
@@ -1579,6 +1581,280 @@ async def start_vote_webhook_server():
                     lst.remove(target_id)
                     save_config(cfg)
 
+            # ---------------- Verification ----------------
+            # Mirrors the `verification` command family exactly (same cfg
+            # keys, same enable-time checks) and adds live "health" checks so
+            # the dashboard can tell an admin WHY something won't work before
+            # they hit save. Nothing here talks to Discord on its own except
+            # posting/refreshing the Verify panel.
+
+            _VERIF_CORE_KEYS = ("channel_id", "unverified_role_id", "verified_role_id")
+
+            def _verif_icon_url() -> Optional[str]:
+                m = re.fullmatch(r"<(a?):[A-Za-z0-9_]{2,32}:(\d{15,25})>", (e(ICON_VERIFICATION, "") or "").strip())
+                if not m:
+                    return None
+                return f"https://cdn.discordapp.com/emojis/{m.group(2)}.{'gif' if m.group(1) else 'png'}?size=48"
+
+            def _verif_health(guild: discord.Guild, vc: dict) -> list:
+                """Ordered checklist the dashboard renders. level is one of
+                ok / warn / error / info. Any `error` blocks enabling."""
+                me = guild.me
+                items = []
+
+                def add(key: str, level: str, label: str, detail: str = "") -> None:
+                    items.append({"key": key, "level": level, "label": label, "detail": detail})
+
+                ch = guild.get_channel(vc.get("channel_id") or 0)
+                if not vc.get("channel_id"):
+                    add("channel", "error", "Verification channel", "Pick the channel where the Verify button will be posted.")
+                elif not ch:
+                    add("channel", "error", "Verification channel", "The saved channel no longer exists — pick a new one.")
+                else:
+                    perms = ch.permissions_for(me)
+                    missing = [n for n, ok in (("View Channel", perms.view_channel), ("Send Messages", perms.send_messages), ("Embed Links", perms.embed_links)) if not ok]
+                    if missing:
+                        add("channel", "warn", f"#{ch.name}", "The bot is missing in this channel: " + ", ".join(missing) + ".")
+                    else:
+                        add("channel", "ok", f"#{ch.name}", "The bot can post the Verify button here.")
+
+                unver = guild.get_role(vc.get("unverified_role_id") or 0)
+                ver = guild.get_role(vc.get("verified_role_id") or 0)
+                for key, role, label, saved_id in (
+                    ("unverified_role", unver, "Unverified role", vc.get("unverified_role_id")),
+                    ("verified_role", ver, "Verified role", vc.get("verified_role_id")),
+                ):
+                    if not saved_id:
+                        add(key, "error", label, "Not set yet.")
+                    elif not role:
+                        add(key, "error", label, "The saved role no longer exists — pick a new one.")
+                    elif role.managed:
+                        add(key, "error", label, f"@{role.name} is managed by an integration, so the bot can't assign it.")
+                    elif role >= me.top_role:
+                        add(key, "error", label, f"@{role.name} is above the bot's highest role — drag the bot's role higher in Server Settings → Roles.")
+                    else:
+                        add(key, "ok", label, f"@{role.name}")
+                if unver and ver and unver.id == ver.id:
+                    add("roles_distinct", "error", "Roles must be different", "The Unverified and Verified roles can't be the same role.")
+
+                if me.guild_permissions.manage_roles:
+                    add("manage_roles", "ok", "Manage Roles permission", "The bot can hand out and remove these roles.")
+                else:
+                    add("manage_roles", "error", "Manage Roles permission", "The bot needs the Manage Roles permission before verification can work.")
+
+                if vc.get("log_channel_id"):
+                    lch = guild.get_channel(vc["log_channel_id"])
+                    if not lch:
+                        add("log_channel", "warn", "Log channel", "The saved log channel no longer exists — pick a new one or clear it.")
+                    else:
+                        lperms = lch.permissions_for(me)
+                        if lperms.view_channel and lperms.send_messages and lperms.embed_links:
+                            add("log_channel", "ok", "Log channel", f"#{lch.name}")
+                        else:
+                            add("log_channel", "warn", "Log channel", f"The bot can't send embeds in #{lch.name}, so verification logs won't appear.")
+                else:
+                    add("log_channel", "info", "Log channel (optional)", "Not set — successful verifications won't be logged.")
+
+                if vc.get("message_id"):
+                    posted = guild.get_channel(vc.get("panel_channel_id") or vc.get("channel_id") or 0)
+                    if posted and ch and posted.id != ch.id:
+                        add("panel", "warn", "Verify button", f"The button is still posted in #{posted.name}, but the verification channel is #{ch.name}. Use Save & Post Panel to move it.")
+                    elif posted:
+                        add("panel", "ok", "Verify button", f"Posted in #{posted.name}.")
+                    else:
+                        add("panel", "warn", "Verify button", "The channel it was posted in no longer exists — post it again.")
+                else:
+                    add("panel", "warn" if vc.get("enabled") else "info", "Verify button",
+                        "Not posted yet — use Save & Post Panel once the items above are green.")
+                return items
+
+            def _get_verification(guild_id: int) -> dict:
+                gc = guild_cfg(cfg, guild_id)
+                vc = gc.get("verification", {})
+                guild = bot.get_guild(guild_id)
+                health = _verif_health(guild, vc) if guild else []
+                unver = guild.get_role(vc.get("unverified_role_id") or 0) if guild else None
+                ver = guild.get_role(vc.get("verified_role_id") or 0) if guild else None
+                posted = guild.get_channel(vc.get("panel_channel_id") or vc.get("channel_id") or 0) if (guild and vc.get("message_id")) else None
+
+                def _sid(key: str) -> Optional[str]:
+                    return str(vc[key]) if vc.get(key) else None
+
+                return {
+                    "enabled": bool(vc.get("enabled")),
+                    "channel_id": _sid("channel_id"),
+                    "unverified_role_id": _sid("unverified_role_id"),
+                    "verified_role_id": _sid("verified_role_id"),
+                    "log_channel_id": _sid("log_channel_id"),
+                    "panel_title": vc.get("panel_title") or "",
+                    "panel_message": vc.get("panel_message") or VERIFY_DEFAULT_PANEL_MESSAGE,
+                    "result_message": vc.get("result_message") or VERIFY_DEFAULT_RESULT_MESSAGE,
+                    "defaults": {
+                        "panel_title": VERIFY_DEFAULT_PANEL_TITLE,
+                        "panel_message": VERIFY_DEFAULT_PANEL_MESSAGE,
+                        "result_message": VERIFY_DEFAULT_RESULT_MESSAGE,
+                    },
+                    "limits": {
+                        "panel_title": VERIFY_PANEL_TITLE_MAX,
+                        "panel_message": VERIFY_PANEL_MESSAGE_MAX,
+                        "result_message": VERIFY_RESULT_MESSAGE_MAX,
+                    },
+                    "panel": {
+                        "is_live": bool(vc.get("message_id")),
+                        "channel_id": str(posted.id) if posted else None,
+                        "channel_name": posted.name if posted else None,
+                    },
+                    "health": health,
+                    "ready": bool(health) and not any(h["level"] == "error" for h in health),
+                    "pending_members": len(unver.members) if unver else None,
+                    "verified_members": len(ver.members) if ver else None,
+                    "icon_url": _verif_icon_url(),
+                    "icon_fallback": "🔐",
+                }
+
+            async def _refresh_live_verification_panel(guild_id: int) -> None:
+                """Edit the already-posted Verify panel in place after a
+                title/message change so it never shows stale text."""
+                gc = guild_cfg(cfg, guild_id)
+                vc = gc.get("verification", {})
+                guild = bot.get_guild(guild_id)
+                if not guild or not vc.get("message_id"):
+                    return
+                ch = guild.get_channel(vc.get("panel_channel_id") or vc.get("channel_id") or 0)
+                if not ch:
+                    return
+                try:
+                    msg = await ch.fetch_message(vc["message_id"])
+                    await msg.edit(embed=_verification_panel_embed(vc), view=VerificationView())
+                except Exception:
+                    logging.warning("Failed to refresh the live verification panel after a dashboard edit", exc_info=True)
+
+            def _set_verification(guild_id: int, update: dict) -> Optional[str]:
+                """Applies a partial update atomically — validated against a
+                copy first, only committed (and saved) if everything passes,
+                so a rejected save never leaves half-applied settings."""
+                guild = bot.get_guild(guild_id)
+                if not guild:
+                    return "Couldn't find that server right now — try again in a moment."
+                gc = guild_cfg(cfg, guild_id)
+                vc = gc.setdefault("verification", {})
+                new = dict(vc)
+
+                for key, label in (("channel_id", "verification channel"), ("log_channel_id", "log channel")):
+                    if key in update:
+                        raw = update[key]
+                        if not raw:
+                            new[key] = None
+                            continue
+                        try:
+                            cid = int(raw)
+                        except (TypeError, ValueError):
+                            return f"Invalid {label}."
+                        chan = guild.get_channel(cid)
+                        if not isinstance(chan, discord.TextChannel):
+                            return f"That {label} doesn't exist (or isn't a text channel) on this server."
+                        new[key] = cid
+
+                for key, label in (("unverified_role_id", "Unverified role"), ("verified_role_id", "Verified role")):
+                    if key in update:
+                        raw = update[key]
+                        if not raw:
+                            new[key] = None
+                            continue
+                        try:
+                            rid = int(raw)
+                        except (TypeError, ValueError):
+                            return f"Invalid {label}."
+                        role = guild.get_role(rid)
+                        if not role or role.is_default():
+                            return f"The {label} doesn't exist on this server."
+                        if role.managed:
+                            return f"@{role.name} is managed by an integration and can't be used as the {label}."
+                        new[key] = rid
+
+                if "panel_title" in update:
+                    new["panel_title"] = (str(update["panel_title"] or "").strip()[:VERIFY_PANEL_TITLE_MAX]) or None
+                if "panel_message" in update:
+                    new["panel_message"] = (str(update["panel_message"] or "").strip()[:VERIFY_PANEL_MESSAGE_MAX]) or VERIFY_DEFAULT_PANEL_MESSAGE
+                if "result_message" in update:
+                    new["result_message"] = (str(update["result_message"] or "").strip()[:VERIFY_RESULT_MESSAGE_MAX]) or VERIFY_DEFAULT_RESULT_MESSAGE
+                if "enabled" in update:
+                    new["enabled"] = bool(update["enabled"])
+
+                if new.get("unverified_role_id") and new.get("unverified_role_id") == new.get("verified_role_id"):
+                    return "The Unverified and Verified roles must be two different roles."
+
+                # Enable-time checks — same bar as `verification enable`. Only
+                # re-run when it's being switched on, or when a core setting of
+                # an already-enabled system changes, so an unrelated edit (like
+                # fixing a typo in the message) never gets blocked by an old
+                # hierarchy problem.
+                core_changed = any(new.get(k) != vc.get(k) for k in _VERIF_CORE_KEYS)
+                if new.get("enabled") and (not vc.get("enabled") or core_changed):
+                    blockers = [h for h in _verif_health(guild, new) if h["level"] == "error"]
+                    if blockers:
+                        first = blockers[0]
+                        return f"Can't enable verification yet — {first['label']}: {first['detail']}"
+
+                panel_changed = any(new.get(k) != vc.get(k) for k in ("panel_title", "panel_message"))
+                vc.update(new)
+                save_config(cfg)
+                if panel_changed and vc.get("message_id"):
+                    asyncio.create_task(_refresh_live_verification_panel(guild_id))
+                return None
+
+            async def _send_verification_panel(guild_id: int, channel_id: Optional[int]) -> Optional[str]:
+                """Post the Verify button, or update it in place if it's
+                already live in the target channel. Posting to a different
+                channel moves it (the old message is removed so there's never
+                two live Verify buttons) — same effect as `verification send`."""
+                guild = bot.get_guild(guild_id)
+                if not guild:
+                    return "Couldn't find that server right now — try again in a moment."
+                gc = guild_cfg(cfg, guild_id)
+                vc = gc.setdefault("verification", {})
+                if not vc.get("enabled"):
+                    return "Turn verification on (and save) before posting the Verify button."
+                target = guild.get_channel(channel_id or vc.get("channel_id") or 0)
+                if not isinstance(target, discord.TextChannel):
+                    return "Pick a text channel to post the Verify button in."
+                perms = target.permissions_for(guild.me)
+                if not (perms.view_channel and perms.send_messages and perms.embed_links):
+                    return "I need View Channel, Send Messages and Embed Links in that channel to post the Verify button."
+
+                embed = _verification_panel_embed(vc)
+                old_channel = guild.get_channel(vc.get("panel_channel_id") or vc.get("channel_id") or 0)
+                old_message_id = vc.get("message_id")
+
+                if old_channel and old_message_id and old_channel.id == target.id:
+                    try:
+                        old_msg = await old_channel.fetch_message(old_message_id)
+                        await old_msg.edit(embed=embed, view=VerificationView())
+                        vc["channel_id"] = vc["panel_channel_id"] = target.id
+                        save_config(cfg)
+                        return None
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        pass  # message is gone / uneditable — fall through to a fresh post
+
+                try:
+                    msg = await target.send(embed=embed, view=VerificationView())
+                except discord.Forbidden:
+                    return "I don't have permission to send messages in that channel."
+                except discord.HTTPException as ex:
+                    return f"Discord rejected the panel message: {ex}"
+
+                if old_channel and old_message_id:
+                    try:
+                        stale = await old_channel.fetch_message(old_message_id)
+                        await stale.delete()
+                    except Exception:
+                        pass  # best-effort cleanup of the superseded panel
+
+                vc["channel_id"] = vc["panel_channel_id"] = target.id
+                vc["message_id"] = msg.id
+                save_config(cfg)
+                return None
+
             # ---------------- My Rank Card / Profile customization ----------------
             # User-scoped (not guild-scoped) — mirrors `rankcolor`/`rankbg`
             # (rank card + level-up card) and `idcardcolor`/`idcardbg`
@@ -1723,6 +1999,9 @@ async def start_vote_webhook_server():
                 set_antispam=_set_antispam,
                 add_antispam_ignore=_add_antispam_ignore,
                 remove_antispam_ignore=_remove_antispam_ignore,
+                get_verification=_get_verification,
+                set_verification=_set_verification,
+                send_verification_panel=_send_verification_panel,
                 get_customization=_get_customization,
                 set_rank_colors=_set_rank_colors,
                 set_rank_background=_set_rank_background,
@@ -2570,6 +2849,24 @@ async def close_ticket_channel(guild: discord.Guild, channel: discord.abc.GuildC
 _PENDING_CAPTCHAS: dict = {}   # uid -> {"code","guild_id","expires","attempts"}
 CAPTCHA_TTL     = 300   # seconds a generated code stays valid
 CAPTCHA_MAX_TRY = 3     # wrong guesses allowed before a fresh code is required
+
+VERIFY_DEFAULT_PANEL_TITLE    = "Verification Required"
+VERIFY_DEFAULT_PANEL_MESSAGE  = "Click **Verify** below — I'll DM you a short captcha to unlock the rest of the server. Make sure your DMs are open!"
+VERIFY_DEFAULT_RESULT_MESSAGE = "Thanks for verifying — enjoy your stay!"
+VERIFY_PANEL_TITLE_MAX   = 80
+VERIFY_PANEL_MESSAGE_MAX = 1000
+VERIFY_RESULT_MESSAGE_MAX = 500
+
+def _verification_panel_embed(vc: dict) -> discord.Embed:
+    """The embed on the public Verify panel — shared by the `verification send`
+    command and the web dashboard so both always produce the exact same card."""
+    embed = base_embed(
+        f"{e(ICON_VERIFICATION, '🔐')} {vc.get('panel_title') or VERIFY_DEFAULT_PANEL_TITLE}",
+        vc.get("panel_message") or VERIFY_DEFAULT_PANEL_MESSAGE,
+        color=COLOR_PRIMARY
+    )
+    embed.set_footer(text=BOT_NAME)
+    return embed
 
 async def _apply_unverified_role(member: discord.Member):
     """Hooked into on_member_join for every guild the bot is in — a no-op
@@ -5571,6 +5868,15 @@ async def pfx_verification(ctx, sub: str = "", *, rest: str = ""):
         save_config(cfg)
         await ctx.send(embed=success_embed("Verification panel message updated. Run `verification send` to repost it with the new text."))
 
+    elif sub == "title":
+        text = rest.strip()
+        vc["panel_title"] = text[:VERIFY_PANEL_TITLE_MAX] or None
+        save_config(cfg)
+        await ctx.send(embed=success_embed(
+            "Verification panel title updated. Run `verification send` to repost it with the new title."
+            if text else "Verification panel title reset to the default."
+        ))
+
     elif sub == "resultmessage":
         text = rest.strip()
         if not text:
@@ -5624,17 +5930,13 @@ async def pfx_verification(ctx, sub: str = "", *, rest: str = ""):
         ch = ctx.guild.get_channel(vc.get("channel_id") or 0)
         if not ch:
             return await ctx.send(embed=error_embed("Verification channel isn't set — run `verification channel #channel` first."))
-        embed = base_embed(
-            f"{e(ICON_VERIFICATION, '🔐')} Verification Required",
-            vc.get("panel_message") or "Click **Verify** below — I'll DM you a short captcha to unlock the rest of the server. Make sure your DMs are open!",
-            color=COLOR_PRIMARY
-        )
-        embed.set_footer(text=BOT_NAME)
+        embed = _verification_panel_embed(vc)
         try:
             msg = await ch.send(embed=embed, view=VerificationView())
         except discord.Forbidden:
             return await ctx.send(embed=error_embed("The bot doesn't have permission to send messages in that channel."))
         vc["message_id"] = msg.id
+        vc["panel_channel_id"] = ch.id
         save_config(cfg)
         await ctx.send(embed=success_embed(f"Verification panel posted in {ch.mention}."))
 
@@ -5662,6 +5964,7 @@ async def pfx_verification(ctx, sub: str = "", *, rest: str = ""):
             "`verification unverifiedrole @role` — role given to members automatically on join\n"
             "`verification verifiedrole @role` — role given once they solve the captcha\n"
             "`verification logchannel #channel` — *(optional)* log every successful verification\n"
+            "`verification title <text>` — custom title on the verification panel embed (empty = default)\n"
             "`verification message <text>` — custom text shown on the verification panel embed\n"
             "`verification resultmessage <text>` — custom text shown on the pass/fail result embed\n"
             "`verification enable` — turn the feature on (needs the 3 items above set first)\n"
