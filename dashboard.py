@@ -116,6 +116,9 @@ def build_dashboard_routes(
     set_antispam: Callable[[int, dict], Optional[str]],
     add_antispam_ignore: Callable[[int, str, int], Optional[str]],
     remove_antispam_ignore: Callable[[int, str, int], None],
+    get_verification: Callable[[int], dict],
+    set_verification: Callable[[int, dict], Optional[str]],
+    send_verification_panel: Callable[[int, Optional[int]], Awaitable[Optional[str]]],
     get_customization: Callable[[int], dict],
     set_rank_colors: Callable[[int, Optional[list]], Optional[str]],
     set_rank_background: Callable[[int, Optional[str]], Optional[str]],
@@ -166,6 +169,17 @@ def build_dashboard_routes(
       - get_antinuke(guild_id)       -> {"enabled", "log_channel", "punishment", "whitelist": [...], "bot_has_audit_log_perm"}
       - set_antinuke(guild_id, dict) -> applies + persists a partial update; returns an error string or None
       - add/remove_antinuke_whitelist(guild_id, user_id) -> mutate the whitelist by one user
+      - get_verification(guild_id)   -> {"enabled", "channel_id", "unverified_role_id", "verified_role_id",
+        "log_channel_id", "panel_title", "panel_message", "result_message", "defaults": {...}, "limits": {...},
+        "panel": {"is_live","channel_id","channel_name"}, "health": [{"key","level","label","detail"}],
+        "ready": bool, "pending_members", "verified_members", "icon_url", "icon_fallback"} — mirrors the
+        `verification` command family plus live health checks (level is ok / warn / error / info).
+      - set_verification(guild_id, dict) -> partial update, validated as a whole and only committed if every
+        check passes (same bar as `verification enable`, plus the two roles must differ). Returns an error
+        string or None, and refreshes the live Verify panel in place when its title/message changed.
+      - send_verification_panel(guild_id, channel_id|None) -> ASYNC (await this one). Posts the Verify button
+        (or edits it in place if it's already live in that channel; a different channel moves it). Returns an
+        error string or None.
       - get_customization(uid)       -> {"is_premium", "rank_colors", "rank_background", "profile_colors", "profile_background"}
         (rank_* mirrors the `rankcolor`/`rankbg` commands — rank card + level-up card;
          profile_* mirrors `idcardcolor`/`idcardbg` — the `profile` ID card, kept separate)
@@ -372,7 +386,11 @@ def build_dashboard_routes(
             return err
         bot = get_bot()
         guild = bot.get_guild(int(guild_id))
-        roles = [{"id": str(r.id), "name": r.name} for r in guild.roles if not r.is_default()]
+        top = guild.me.top_role if guild.me else None
+        roles = [
+            {"id": str(r.id), "name": r.name, "assignable": bool(top and not r.managed and r < top)}
+            for r in guild.roles if not r.is_default()
+        ]
         roles.sort(key=lambda r: r["name"].lower())
         return web.json_response(roles)
 
@@ -874,6 +892,63 @@ def build_dashboard_routes(
         order_id = create_premium_order(int(sess["uid"]), sess["username"], product, plan_id, plan_label, price)
         return web.json_response({"order_id": order_id})
 
+    # ---------------- Verification ----------------
+
+    async def api_get_verification(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        return web.json_response(get_verification(int(guild_id)))
+
+    async def api_patch_verification(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "invalid_json"}, status=400)
+        update = {}
+        if "enabled" in body:
+            update["enabled"] = bool(body["enabled"])
+        for key in ("channel_id", "unverified_role_id", "verified_role_id", "log_channel_id"):
+            if key in body:
+                update[key] = str(body[key]) if body[key] else None
+        for key in ("panel_title", "panel_message", "result_message"):
+            if key in body:
+                update[key] = str(body[key]) if body[key] is not None else ""
+        error = set_verification(int(guild_id), update)
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response(get_verification(int(guild_id)))
+
+    async def api_post_verification_panel(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        raw_channel = body.get("channel_id") if isinstance(body, dict) else None
+        try:
+            channel_id = int(raw_channel) if raw_channel else None
+        except (TypeError, ValueError):
+            return web.json_response({"error": "invalid_channel_id"}, status=400)
+        error = await send_verification_panel(int(guild_id), channel_id)
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response(get_verification(int(guild_id)))
+
     # ---------------- Frontend shell ----------------
 
     async def serve_dashboard_shell(request: web.Request) -> web.Response:
@@ -916,6 +991,9 @@ def build_dashboard_routes(
     app.router.add_patch("/api/guilds/{guild_id}/antispam", api_patch_antispam)
     app.router.add_post("/api/guilds/{guild_id}/antispam/ignore/{kind}", api_add_antispam_ignore)
     app.router.add_delete("/api/guilds/{guild_id}/antispam/ignore/{kind}/{target_id}", api_remove_antispam_ignore)
+    app.router.add_get("/api/guilds/{guild_id}/verification", api_get_verification)
+    app.router.add_patch("/api/guilds/{guild_id}/verification", api_patch_verification)
+    app.router.add_post("/api/guilds/{guild_id}/verification/panel", api_post_verification_panel)
     app.router.add_get("/dashboard", serve_dashboard_shell)
     app.router.add_get("/dashboard/{guild_id}", serve_dashboard_shell)
 
@@ -1242,6 +1320,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .order-done{ text-align:center; padding:20px 0; }
   .order-done-icon{ width:52px; height:52px; border-radius:50%; background:rgba(245,166,35,0.14); color:var(--gold); font-size:24px; display:flex; align-items:center; justify-content:center; margin:0 auto 16px; }
   .order-done p{ color:var(--muted); font-size:13.5px; line-height:1.6; margin-top:8px; }
+
+  /* ---------- Verification ---------- */
+  .vf-layout{ display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:28px; align-items:start; }
+  @media (max-width:900px){ .vf-layout{ grid-template-columns:1fr; } }
+  .vf-side{ position:sticky; top:20px; display:flex; flex-direction:column; gap:22px; }
+  @media (max-width:900px){ .vf-side{ position:static; } }
+  .vf-stats{ display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-bottom:26px; }
+  @media (max-width:520px){ .vf-stats{ grid-template-columns:1fr; } }
+  .vf-stat{ background:var(--surface-2); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .vf-stat-label{ font-size:11px; text-transform:uppercase; letter-spacing:0.07em; color:var(--muted-2); font-weight:600; margin-bottom:6px; }
+  .vf-stat-value{ font-size:20px; font-weight:700; }
+  .vf-stat-value.on{ color:#4ade80; }
+  .vf-stat-value.off{ color:var(--muted); }
+  .vf-section-title{ font-size:15px; font-weight:600; margin:2px 0 14px; }
+  .vf-checks{ display:flex; flex-direction:column; gap:8px; margin-bottom:28px; }
+  .vf-check{ display:flex; gap:12px; align-items:flex-start; background:var(--surface-2); border:1px solid var(--line); border-radius:10px; padding:11px 14px; }
+  .vf-check-icon{ width:20px; height:20px; border-radius:50%; flex-shrink:0; display:flex; align-items:center; justify-content:center; font-size:11px; font-weight:800; margin-top:1px; }
+  .vf-check.ok .vf-check-icon{ background:rgba(74,222,128,0.15); color:#4ade80; }
+  .vf-check.warn .vf-check-icon{ background:rgba(245,166,35,0.15); color:var(--gold); }
+  .vf-check.error .vf-check-icon{ background:rgba(216,25,65,0.16); color:var(--crimson-bright); }
+  .vf-check.info .vf-check-icon{ background:rgba(255,255,255,0.06); color:var(--muted); }
+  .vf-check-title{ font-size:13.5px; font-weight:600; word-break:break-word; }
+  .vf-check-detail{ font-size:12.5px; color:var(--muted); margin-top:2px; line-height:1.45; word-break:break-word; }
+  .vf-counter{ font-size:11.5px; color:var(--muted-2); display:flex; justify-content:space-between; align-items:center; margin-top:6px; }
+  .vf-link-btn{ background:transparent; border:none; color:var(--gold); font-size:11.5px; cursor:pointer; padding:0; font-family:'Outfit',sans-serif; }
+  .vf-link-btn:hover{ text-decoration:underline; }
+  .vf-actions{ display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-top:26px; }
+  .vf-actions .btn:disabled{ opacity:0.55; cursor:not-allowed; }
+  .vf-tip{ font-size:12.5px; color:var(--muted); line-height:1.65; background:rgba(245,166,35,0.06); border:1px solid rgba(245,166,35,0.22); border-radius:10px; padding:14px 16px; margin-top:26px; }
+  .vf-tip b{ color:var(--gold); }
+  .vf-embed{ background:var(--surface-2); border:1px solid var(--line); border-left:4px solid #8B0000; border-radius:8px; padding:14px 16px; }
+  .vf-embed-title{ font-size:14px; font-weight:700; margin-bottom:8px; display:flex; align-items:center; gap:7px; word-break:break-word; }
+  .vf-embed-title img{ width:18px; height:18px; flex-shrink:0; }
+  .vf-embed-desc{ font-size:12.5px; color:var(--muted); line-height:1.55; word-break:break-word; }
+  .vf-embed-desc b{ color:var(--ink); }
+  .vf-embed-btn{ display:inline-flex; align-items:center; margin-top:12px; padding:7px 18px; border-radius:5px; font-size:12.5px; font-weight:600; background:#4e5058; color:#fff; }
+  .vf-embed-fields{ display:grid; grid-template-columns:1fr 1fr; gap:10px 14px; margin-top:10px; }
+  .vf-embed-field.wide{ grid-column:1 / -1; }
+  .vf-embed-field-name{ font-size:11.5px; font-weight:700; color:var(--ink); margin-bottom:2px; }
+  .vf-embed-field-value{ font-size:12px; color:var(--muted); word-break:break-word; }
+  .vf-caption{ font-size:11px; color:var(--muted-2); text-align:center; margin-top:8px; }
 </style>
 </head>
 <body>
@@ -1259,6 +1378,9 @@ const app = document.getElementById('app');
 const navRight = document.getElementById('navRight');
 
 function el(html){ const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.childNodes.length === 1 ? t.content.firstChild : t.content; }
+
+const _ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+function escHtml(v){ return String(v === null || v === undefined ? '' : v).replace(/[&<>"']/g, ch => _ESC_MAP[ch]); }
 
 async function api(path, opts={}) {
   const res = await fetch(path, { credentials: 'same-origin', headers: {'X-Requested-With':'vallent-dashboard','Content-Type':'application/json'}, ...opts });
@@ -1663,7 +1785,7 @@ function setBadge(card, enabled) {
 
 async function renderGuildEditor(guildId, me) {
   app.innerHTML = '<div class="loading">Loading server settings…</div>';
-  const [lvlRes, chRes, rolesRes, catRes, anRes, asRes, tixRes, compRes, emojiRes] = await Promise.all([
+  const [lvlRes, chRes, rolesRes, catRes, anRes, asRes, tixRes, compRes, emojiRes, vfRes] = await Promise.all([
     api(`/api/guilds/${guildId}/leveling`),
     api(`/api/guilds/${guildId}/channels`),
     api(`/api/guilds/${guildId}/roles`),
@@ -1673,6 +1795,7 @@ async function renderGuildEditor(guildId, me) {
     api(`/api/guilds/${guildId}/tickets`),
     api(`/api/guilds/${guildId}/components`),
     api(`/api/guilds/${guildId}/emojis`),
+    api(`/api/guilds/${guildId}/verification`),
   ]);
   if (lvlRes.status === 403 || lvlRes.status === 404) {
     app.innerHTML = `<div class="loading">You don't have access to manage this server.</div>`;
@@ -1687,6 +1810,7 @@ async function renderGuildEditor(guildId, me) {
   const tix = await tixRes.json();
   const comps = await compRes.json();
   const guildEmojis = emojiRes.ok ? await emojiRes.json() : [];
+  const vfData = vfRes.ok ? await vfRes.json() : null;
   const guildMeta = (me && me.guilds || []).find(g => g.id === guildId);
 
   app.innerHTML = '';
@@ -2748,15 +2872,271 @@ async function renderGuildEditor(guildId, me) {
     };
   })();
 
+  if (vfData) {
+    // ---------------- Verification ----------------
+    let vf = vfData;
+    const VF_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#f5a623" stroke-width="1.6"><path d="M9 12l2 2 4-4M7.5 3.5L12 2l4.5 1.5L18 8l-1 8-5 4-5-4-1-8z"/></svg>';
+    const vfChannelOptions = (selectedId) => '<option value="">— Not set —</option>' + channels.map(c => `<option value="${c.id}" ${selectedId === c.id ? 'selected' : ''}>#${escHtml(c.name)}</option>`).join('');
+    const vfRoleOptions = (selectedId) => '<option value="">— Not set —</option>' + roles.map(r => {
+      const bad = r.assignable === false;
+      const isSel = selectedId === r.id;
+      return `<option value="${r.id}" ${isSel ? 'selected' : ''} ${bad && !isSel ? 'disabled' : ''}>@${escHtml(r.name)}${bad ? ' — bot can’t assign (above its role / managed)' : ''}</option>`;
+    }).join('');
+
+    const vfCard = makePanelPage('verification', VF_SVG, 'Verification', 'Captcha gate — new members must pass a DM captcha to unlock the server', vf.enabled, `
+      <div class="vf-stats" id="vfStats"></div>
+      <div class="vf-layout">
+        <div class="vf-main">
+          <div class="vf-section-title">Setup checklist</div>
+          <div class="vf-checks" id="vfChecks"></div>
+
+          <div class="vf-section-title">Configuration</div>
+          <div class="field">
+            <label>Enabled</label>
+            <label class="toggle"><input type="checkbox" id="vfEnabled" ${vf.enabled ? 'checked' : ''}><span class="toggle-slider"></span></label>
+            <div class="soon-note">While on, every new human member gets the Unverified role the moment they join. Existing members are never touched.</div>
+          </div>
+          <div class="field">
+            <label>Verification Channel</label>
+            <select id="vfChannel">${vfChannelOptions(vf.channel_id)}</select>
+            <div class="soon-note">Where the Verify button gets posted.</div>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label>Unverified Role</label>
+              <select id="vfUnverified">${vfRoleOptions(vf.unverified_role_id)}</select>
+              <div class="soon-note">Given automatically on join.</div>
+            </div>
+            <div class="field">
+              <label>Verified Role</label>
+              <select id="vfVerified">${vfRoleOptions(vf.verified_role_id)}</select>
+              <div class="soon-note">Given once the captcha is solved.</div>
+            </div>
+          </div>
+          <div class="field">
+            <label>Log Channel (optional)</label>
+            <select id="vfLog">${vfChannelOptions(vf.log_channel_id)}</select>
+            <div class="soon-note">Every successful verification is logged here.</div>
+          </div>
+
+          <div class="vf-section-title" style="margin-top:30px;">Messages</div>
+          <div class="field">
+            <label>Panel Title</label>
+            <input type="text" id="vfTitle" maxlength="${vf.limits.panel_title}" placeholder="${escHtml(vf.defaults.panel_title)}" value="${escHtml(vf.panel_title)}">
+            <div class="soon-note">Leave empty to use the default title.</div>
+          </div>
+          <div class="field">
+            <label>Panel Message</label>
+            <textarea id="vfPanelMsg" rows="4" maxlength="${vf.limits.panel_message}">${escHtml(vf.panel_message)}</textarea>
+            <div class="vf-counter"><span id="vfPanelCount"></span><button type="button" class="vf-link-btn" id="vfPanelReset">Reset to default</button></div>
+          </div>
+          <div class="field">
+            <label>Result Message</label>
+            <textarea id="vfResultMsg" rows="3" maxlength="${vf.limits.result_message}">${escHtml(vf.result_message)}</textarea>
+            <div class="vf-counter"><span id="vfResultCount"></span><button type="button" class="vf-link-btn" id="vfResultReset">Reset to default</button></div>
+          </div>
+
+          <div class="vf-actions">
+            <button class="btn btn-primary" id="vfSave">Save Changes</button>
+            <button class="btn btn-ghost" id="vfPost">Save &amp; Post Panel</button>
+            <span class="save-status" id="vfStatus"></span>
+          </div>
+
+          <div class="vf-tip">
+            <b>How it works.</b> A new member gets the Unverified role, clicks <b>Verify</b> in the channel above, and the bot DMs them a captcha image. Solving it swaps Unverified for Verified.
+            Members need <b>Direct Messages from server members</b> enabled to receive the code.<br><br>
+            <b>Recommended setup.</b> In Discord, hide every channel from the Unverified role except the verification channel, and give the Verified role access to the rest of the server.
+            The bot’s own role must sit <b>above</b> both roles in Server Settings → Roles.
+          </div>
+        </div>
+
+        <div class="vf-side">
+          <div>
+            <div class="vf-section-title">Verify panel</div>
+            <div class="vf-embed">
+              <div class="vf-embed-title" id="vfPrevTitle"></div>
+              <div class="vf-embed-desc" id="vfPrevDesc"></div>
+              <div class="vf-embed-btn">Verify</div>
+            </div>
+            <div class="vf-caption">Live preview — updates as you type</div>
+          </div>
+          <div>
+            <div class="vf-section-title">Result card</div>
+            <div class="vf-embed">
+              <div class="vf-embed-title" id="vfResTitle"></div>
+              <div class="vf-embed-fields">
+                <div class="vf-embed-field"><div class="vf-embed-field-name">Username</div><div class="vf-embed-field-value" id="vfResUser"></div></div>
+                <div class="vf-embed-field"><div class="vf-embed-field-name">Status</div><div class="vf-embed-field-value">✅ Verified</div></div>
+                <div class="vf-embed-field wide"><div class="vf-embed-field-name">Verification Time</div><div class="vf-embed-field-value" id="vfResTime"></div></div>
+                <div class="vf-embed-field wide"><div class="vf-embed-field-name">Message</div><div class="vf-embed-field-value" id="vfResMsg"></div></div>
+              </div>
+            </div>
+            <div class="vf-caption">Shown to the member after they finish the captcha</div>
+          </div>
+        </div>
+      </div>
+    `);
+
+    const vfEls = {
+      enabled: vfCard.querySelector('#vfEnabled'),
+      channel: vfCard.querySelector('#vfChannel'),
+      unverified: vfCard.querySelector('#vfUnverified'),
+      verified: vfCard.querySelector('#vfVerified'),
+      log: vfCard.querySelector('#vfLog'),
+      title: vfCard.querySelector('#vfTitle'),
+      panelMsg: vfCard.querySelector('#vfPanelMsg'),
+      resultMsg: vfCard.querySelector('#vfResultMsg'),
+      status: vfCard.querySelector('#vfStatus'),
+      save: vfCard.querySelector('#vfSave'),
+      post: vfCard.querySelector('#vfPost'),
+    };
+
+    function vfMd(text) {
+      return escHtml(text).replace(/[*][*]([^*]+)[*][*]/g, '<b>$1</b>').split(String.fromCharCode(10)).join('<br>');
+    }
+    function vfIconHtml() {
+      return vf.icon_url ? `<img src="${escHtml(vf.icon_url)}" alt="">` : `<span>${vf.icon_fallback}</span>`;
+    }
+
+    function vfRenderStats() {
+      const fmt = (n) => (n === null || n === undefined) ? '—' : String(n);
+      vfCard.querySelector('#vfStats').innerHTML = `
+        <div class="vf-stat"><div class="vf-stat-label">Status</div><div class="vf-stat-value ${vf.enabled ? 'on' : 'off'}">${vf.enabled ? 'Active' : 'Off'}</div></div>
+        <div class="vf-stat"><div class="vf-stat-label">Awaiting verification</div><div class="vf-stat-value">${fmt(vf.pending_members)}</div></div>
+        <div class="vf-stat"><div class="vf-stat-label">Verified members</div><div class="vf-stat-value">${fmt(vf.verified_members)}</div></div>
+      `;
+    }
+
+    function vfRenderChecks() {
+      const icons = { ok: '✓', warn: '!', error: '✕', info: 'i' };
+      vfCard.querySelector('#vfChecks').innerHTML = vf.health.map(h => `
+        <div class="vf-check ${h.level}">
+          <div class="vf-check-icon">${icons[h.level] || 'i'}</div>
+          <div><div class="vf-check-title">${escHtml(h.label)}</div>${h.detail ? `<div class="vf-check-detail">${escHtml(h.detail)}</div>` : ''}</div>
+        </div>
+      `).join('');
+    }
+
+    function vfRenderPreview() {
+      const title = vfEls.title.value.trim() || vf.defaults.panel_title;
+      const panelMsg = vfEls.panelMsg.value.trim() || vf.defaults.panel_message;
+      const resultMsg = vfEls.resultMsg.value.trim() || vf.defaults.result_message;
+      vfCard.querySelector('#vfPrevTitle').innerHTML = vfIconHtml() + '<span>' + escHtml(title) + '</span>';
+      vfCard.querySelector('#vfPrevDesc').innerHTML = vfMd(panelMsg);
+      vfCard.querySelector('#vfResTitle').innerHTML = vfIconHtml() + '<span>Verification Result</span>';
+      vfCard.querySelector('#vfResUser').textContent = (me && me.username) || 'Member';
+      vfCard.querySelector('#vfResTime').textContent = new Date().toLocaleString();
+      vfCard.querySelector('#vfResMsg').innerHTML = vfMd(resultMsg);
+      vfCard.querySelector('#vfPanelCount').textContent = vfEls.panelMsg.value.length + ' / ' + vf.limits.panel_message;
+      vfCard.querySelector('#vfResultCount').textContent = vfEls.resultMsg.value.length + ' / ' + vf.limits.result_message;
+    }
+
+    // Re-sync everything on screen from a fresh server response (the server
+    // may have normalised a value, e.g. a blank message back to its default).
+    function vfRefresh() {
+      setBadge(vfCard, vf.enabled);
+      const dot = sidebarNav.querySelector('[data-target="verification"] .sidebar-dot');
+      if (dot) dot.className = 'sidebar-dot ' + (vf.enabled ? 'on' : 'off');
+      vfEls.enabled.checked = vf.enabled;
+      vfEls.title.value = vf.panel_title;
+      vfEls.panelMsg.value = vf.panel_message;
+      vfEls.resultMsg.value = vf.result_message;
+      vfRenderStats();
+      vfRenderChecks();
+      vfRenderPreview();
+    }
+
+    function vfBody() {
+      return {
+        enabled: vfEls.enabled.checked,
+        channel_id: vfEls.channel.value || null,
+        unverified_role_id: vfEls.unverified.value || null,
+        verified_role_id: vfEls.verified.value || null,
+        log_channel_id: vfEls.log.value || null,
+        panel_title: vfEls.title.value,
+        panel_message: vfEls.panelMsg.value,
+        result_message: vfEls.resultMsg.value,
+      };
+    }
+
+    function vfSetStatus(text, kind) {
+      vfEls.status.textContent = text;
+      vfEls.status.className = 'save-status' + (kind ? ' ' + kind : '');
+    }
+
+    async function vfSaveRequest() {
+      const res = await api(`/api/guilds/${guildId}/verification`, { method: 'PATCH', body: JSON.stringify(vfBody()) });
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok) {
+        vfSetStatus(data.error || 'Failed to save — try again.', 'err');
+        vfEls.enabled.checked = vf.enabled;
+        return null;
+      }
+      vf = data;
+      vfRefresh();
+      return data;
+    }
+
+    [vfEls.title, vfEls.panelMsg, vfEls.resultMsg].forEach(inp => inp.addEventListener('input', vfRenderPreview));
+    vfCard.querySelector('#vfPanelReset').onclick = (e) => { e.stopPropagation(); vfEls.panelMsg.value = vf.defaults.panel_message; vfRenderPreview(); };
+    vfCard.querySelector('#vfResultReset').onclick = (e) => { e.stopPropagation(); vfEls.resultMsg.value = vf.defaults.result_message; vfRenderPreview(); };
+
+    vfEls.save.onclick = async (e) => {
+      e.stopPropagation();
+      vfEls.save.disabled = true; vfEls.post.disabled = true;
+      vfSetStatus('Saving...', '');
+      try {
+        const data = await vfSaveRequest();
+        if (data) vfSetStatus(vf.panel.is_live ? 'Saved — live panel updated too.' : 'Saved.', 'ok');
+      } finally {
+        vfEls.save.disabled = false; vfEls.post.disabled = false;
+      }
+    };
+
+    vfEls.post.onclick = async (e) => {
+      e.stopPropagation();
+      if (!vfEls.enabled.checked) {
+        vfSetStatus('Turn on Enabled first — the Verify button only works while verification is on.', 'err');
+        return;
+      }
+      vfEls.save.disabled = true; vfEls.post.disabled = true;
+      vfSetStatus('Saving...', '');
+      try {
+        const saved = await vfSaveRequest();
+        if (!saved) return;
+        vfSetStatus('Posting...', '');
+        const res = await api(`/api/guilds/${guildId}/verification/panel`, { method: 'POST', body: JSON.stringify({ channel_id: vfEls.channel.value || null }) });
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
+        if (res.ok) {
+          vf = data;
+          vfRefresh();
+          vfSetStatus('Verify panel posted.', 'ok');
+        } else {
+          vfSetStatus(data.error || 'Failed to post — try again.', 'err');
+        }
+      } finally {
+        vfEls.save.disabled = false; vfEls.post.disabled = false;
+      }
+    };
+
+    vfRefresh();
+
+  }
+
   // ---------------- Sidebar registration + default view ----------------
   addSidebarItem('leveling', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 20V10M12 20V4M20 20v-7"/></svg>', 'Level & XP', lvl.enabled ? 'on' : 'off');
   addSidebarItem('antinuke', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>', 'Anti-Nuke', an.enabled ? 'on' : 'off');
   addSidebarItem('antispam', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6l8-4z"/><path d="M9 12l2 2 4-4"/></svg>', 'Antispam', as_.enabled ? 'on' : 'off');
   addSidebarItem('tickets', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 10h16"/></svg>', 'Ticket System', tix.panels.length ? 'on' : 'off');
   addSidebarItem('components', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6M9 13h6M9 17h3"/></svg>', 'Message Components', comps.components.length ? 'on' : 'off');
+  if (vfData) addSidebarItem('verification', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 12l2 2 4-4M7.5 3.5L12 2l4.5 1.5L18 8l-1 8-5 4-5-4-1-8z"/></svg>', 'Verification', vfData.enabled ? 'on' : 'off');
   sidebarNav.appendChild(el(`<div class="sidebar-divider"></div>`));
   addSidebarComingSoon('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6l8-4z"/></svg>', 'Moderation');
+  if (!vfData) {
   addSidebarComingSoon('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 12l2 2 4-4M7.5 3.5L12 2l4.5 1.5L18 8l-1 8-5 4-5-4-1-8z"/></svg>', 'Verification');
+  }
   showSystem('leveling');
 }
 
