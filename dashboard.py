@@ -1051,8 +1051,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .topbar{ position:sticky; top:0; z-index:50; height:var(--bar); background:rgba(17,16,19,0.92); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); border-bottom:1px solid var(--line); }
   .topbar-row{ height:100%; display:flex; align-items:center; gap:14px; padding:0 20px; }
   .brand{ display:flex; align-items:center; gap:10px; font-family:var(--font-head); font-weight:600; font-size:16px; letter-spacing:-0.01em; }
-  .hex{ width:28px; height:28px; border-radius:8px; background:var(--accent); display:flex; align-items:center; justify-content:center; flex-shrink:0; }
-  .hex span{ font-family:var(--font-head); font-weight:700; font-size:15px; color:#fff; line-height:1; }
+  .hex{ width:32px; height:32px; flex-shrink:0; background:url("https://vallentexs.web.id/assets/logo.png") center/contain no-repeat; }
+  .hex span{ display:none; }
   .topbar-sep{ width:1px; height:18px; background:var(--line-2); }
   .topbar-section{ font-size:13.5px; color:var(--muted); }
   .brand-site-link{ margin-left:8px; font-size:13px; color:var(--muted-2); transition:color .15s ease; }
@@ -1078,8 +1078,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   #navRight .btn{ padding:6px 12px; font-size:13px; }
   .loading{ text-align:center; padding:120px 0; color:var(--muted-2); font-size:14px; }
   .login-card{ max-width:400px; margin:80px auto; text-align:center; padding:40px 32px; border:1px solid var(--line); border-radius:var(--radius-lg); background:var(--surface); }
-  .login-card .hex{ width:44px; height:44px; border-radius:12px; }
-  .login-card .hex span{ font-size:22px; }
+  .login-card .hex{ width:60px; height:60px; margin:0 auto; }
   .login-card h1{ font-size:24px; line-height:1.25; margin:20px 0 10px; }
   .login-card p{ color:var(--muted); font-size:14px; margin-bottom:26px; line-height:1.6; }
 
