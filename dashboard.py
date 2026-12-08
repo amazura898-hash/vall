@@ -54,6 +54,47 @@ SESSION_COOKIE = "vx_session"
 SESSION_MAX_AGE = 60 * 60 * 24 * 7  # 7 days
 MANAGE_GUILD_BIT = 0x20
 
+# ── Website checkout ────────────────────────────────────────────────
+# Source of truth for what an order costs. The checkout page and the
+# order endpoint both read from here, so a buyer editing the URL or the
+# request can never change the price. KEEP IN SYNC with pricing.html:
+# when you change a price or add a plan there, change it here too.
+PRICING = {
+    "premium": {
+        "7d":       {"label": "7 Days",   "price": "0.99"},
+        "15d":      {"label": "15 Days",  "price": "1.55"},
+        "31d":      {"label": "31 Days",  "price": "3.88"},
+        "lifetime": {"label": "Lifetime", "price": "7.99"},
+    },
+    "noprefix": {
+        "10d":      {"label": "10 Days",  "price": "0.99"},
+        "25d":      {"label": "25 Days",  "price": "1.99"},
+        "31d":      {"label": "31 Days",  "price": "2.44"},
+        "lifetime": {"label": "Lifetime", "price": "6.99"},
+    },
+    "badge": {
+        "1badge":   {"label": "1 Badge",      "price": "0.77"},
+        "2badges":  {"label": "2 Badges",     "price": "1.11"},
+        "4badges":  {"label": "3 + 1 Badges", "price": "2.11"},
+    },
+}
+MAX_PROOF_BYTES = 6 * 1024 * 1024   # payment-proof screenshot upload cap
+MAX_QRIS_BYTES = 5 * 1024 * 1024
+ORDER_COOLDOWN_SECONDS = 30         # min gap after an accepted order, per account
+ORDER_MAX_PER_HOUR = 12             # upload attempts (accepted or rejected) per account per hour
+
+
+def sniff_image(data: bytes) -> Optional[str]:
+    """Return 'png' / 'jpg' / 'webp' by magic bytes, or None if it isn't one
+    of those. We never trust the filename or the browser's content-type."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
 
 # ══════════════════════════════════════════════════════════════════
 # SIGNED SESSION COOKIE — stateless, no DB/session store needed
@@ -125,7 +166,7 @@ def build_dashboard_routes(
     set_profile_colors: Callable[[int, Optional[list]], Optional[str]],
     set_profile_background: Callable[[int, Optional[str]], Optional[str]],
     get_payment_methods: Callable[[], dict],
-    create_premium_order: Callable[[int, str, str, str, str, str], str],
+    create_premium_order: Callable[..., str],
 ) -> None:
     """Registers every /auth, /dashboard, and /api route onto the shared
     aiohttp `app` (the same one the top.gg webhook runs on). Everything
@@ -190,12 +231,14 @@ def build_dashboard_routes(
       - get_payment_methods() -> {"qris": {...}, "bank": {...}, "ewallet": {...}} — only the enabled
         ones (and only their display fields) are meant to reach the client; the bot owner configures
         these themselves once real payment is wired up.
-      - create_premium_order(uid, username, product, plan_id, plan_label, price) -> order_id (str).
-        Called once a logged-in user submits the checkout form on /dashboard/checkout. This is an
+      - create_premium_order(uid, username, product, plan_id, plan_label, price, proof, proof_ext)
+        -> order_id (str). Called once a logged-in user submits the checkout form on
+        /dashboard/checkout. `plan_label`/`price` come from PRICING above (never from the client);
+        `proof` is the verified payment-screenshot bytes and `proof_ext` is png/jpg/webp. This is an
         ORDER, not a confirmed payment — persisting it and (best-effort) notifying the bot owner is
-        entirely up to this callable; the actual payment verification/fulfillment stays manual
-        (the owner still runs `grantpremium`/`noprefix` themselves) until real payment processing
-        is wired up.
+        entirely up to this callable; fulfillment stays manual (the owner runs `grantpremium`/`noprefix`
+        themselves). It may raise ValueError(message) to reject an order (e.g. too many pending
+        orders); the message is shown to the buyer as-is.
     """
 
     def _session_from_request(request: web.Request) -> Optional[dict]:
@@ -863,7 +906,9 @@ def build_dashboard_routes(
 
     # ---------------- Premium checkout (order intake — no live payment yet) ----------------
 
-    _PRODUCTS = {"premium", "noprefix", "badge"}
+    _order_attempts: dict = {}   # uid -> [timestamps of recent upload attempts]
+    _order_last_ok: dict = {}    # uid -> time of the last accepted order
+    _qris_cache: dict = {}       # url -> (fetched_at, bytes, content_type)
 
     async def api_get_payment_methods(request: web.Request) -> web.Response:
         sess = _session_from_request(request)
@@ -871,26 +916,112 @@ def build_dashboard_routes(
             return web.json_response({"error": "not_logged_in"}, status=401)
         return web.json_response(get_payment_methods())
 
+    async def api_get_premium_plans(request: web.Request) -> web.Response:
+        sess = _session_from_request(request)
+        if not sess:
+            return web.json_response({"error": "not_logged_in"}, status=401)
+        return web.json_response(PRICING)
+
+    async def api_get_qris_image(request: web.Request) -> web.Response:
+        """Serves the owner's QRIS image from our own origin so the checkout
+        page can show it reliably (no hotlink/expiry surprises mid-checkout)
+        and offer a real Download button (`?download=1`)."""
+        sess = _session_from_request(request)
+        if not sess:
+            return web.json_response({"error": "not_logged_in"}, status=401)
+        url = str((get_payment_methods().get("qris") or {}).get("image_url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            return web.json_response({"error": "no_qris"}, status=404)
+        hit = _qris_cache.get(url)
+        if hit and time.time() - hit[0] < 600:
+            _, body, ctype = hit
+        else:
+            try:
+                timeout = aiohttp.ClientTimeout(total=10)
+                async with aiohttp.ClientSession(timeout=timeout) as http:
+                    async with http.get(url) as r:
+                        if r.status != 200:
+                            return web.json_response({"error": "qris_unavailable"}, status=502)
+                        ctype = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                        if not ctype.startswith("image/"):
+                            return web.json_response({"error": "qris_not_an_image"}, status=502)
+                        buf = bytearray()
+                        async for chunk in r.content.iter_chunked(65536):
+                            buf.extend(chunk)
+                            if len(buf) > MAX_QRIS_BYTES:
+                                return web.json_response({"error": "qris_too_large"}, status=502)
+                        body = bytes(buf)
+            except Exception:
+                log.warning("Could not fetch the QRIS image", exc_info=True)
+                return web.json_response({"error": "qris_unavailable"}, status=502)
+            _qris_cache[url] = (time.time(), body, ctype)
+        ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}.get(ctype, "png")
+        disposition = "attachment" if request.query.get("download") else "inline"
+        return web.Response(body=body, content_type=ctype, headers={
+            "Content-Disposition": f'{disposition}; filename="QRIS-VALLENT-EXS.{ext}"',
+            "Cache-Control": "private, max-age=300",
+        })
+
     async def api_post_premium_order(request: web.Request) -> web.Response:
         sess = _session_from_request(request)
         if not sess:
             return web.json_response({"error": "not_logged_in"}, status=401)
         if request.headers.get("X-Requested-With") != "vallent-dashboard":
             return web.json_response({"error": "bad_request"}, status=400)
+        if not request.content_type.startswith("multipart/"):
+            return web.json_response({"error": "Please attach your payment proof."}, status=400)
+
+        uid = int(sess["uid"])
+        now = time.time()
+        last_ok = _order_last_ok.get(uid, 0)
+        if now - last_ok < ORDER_COOLDOWN_SECONDS:
+            wait = int(ORDER_COOLDOWN_SECONDS - (now - last_ok)) + 1
+            return web.json_response({"error": f"Please wait {wait}s before submitting another order."}, status=429)
+        recent = [t for t in _order_attempts.get(uid, []) if now - t < 3600]
+        if len(recent) >= ORDER_MAX_PER_HOUR:
+            return web.json_response({"error": "Too many order attempts. Please try again in a while or contact support."}, status=429)
+        recent.append(now)
+        _order_attempts[uid] = recent
+
+        fields: dict = {}
+        proof = bytearray()
         try:
-            body = await request.json()
+            reader = await request.multipart()
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                if not hasattr(part, "read_chunk"):
+                    continue
+                if part.name == "proof":
+                    while True:
+                        chunk = await part.read_chunk(65536)
+                        if not chunk:
+                            break
+                        proof.extend(chunk)
+                        if len(proof) > MAX_PROOF_BYTES:
+                            return web.json_response({"error": "That image is too large (max 6 MB). Try a smaller screenshot."}, status=413)
+                elif part.name in ("product", "plan_id"):
+                    fields[part.name] = (await part.text())[:40].strip()
         except Exception:
-            return web.json_response({"error": "invalid_json"}, status=400)
+            return web.json_response({"error": "Couldn't read the upload. Please try again."}, status=400)
 
-        product   = str(body.get("product", "")).strip().lower()
-        plan_id   = str(body.get("plan_id", "")).strip()
-        plan_label = str(body.get("plan_label", "")).strip()[:60]
-        price     = str(body.get("price", "")).strip()[:20]
-        if product not in _PRODUCTS or not plan_id or not plan_label or not price:
-            return web.json_response({"error": "Missing or invalid order details."}, status=400)
+        product = fields.get("product", "").lower()
+        plan_id = fields.get("plan_id", "")
+        plan = (PRICING.get(product) or {}).get(plan_id)
+        if not plan:
+            return web.json_response({"error": "That plan doesn't exist. Go back to pricing and pick again."}, status=400)
+        ext = sniff_image(bytes(proof)) if len(proof) > 2048 else None
+        if not ext:
+            return web.json_response({"error": "Attach your payment proof as a PNG, JPG or WEBP screenshot."}, status=400)
 
-        order_id = create_premium_order(int(sess["uid"]), sess["username"], product, plan_id, plan_label, price)
-        return web.json_response({"order_id": order_id})
+        try:
+            order_id = create_premium_order(uid, sess["username"], product, plan_id,
+                                            plan["label"], plan["price"], bytes(proof), ext)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        _order_last_ok[uid] = time.time()
+        return web.json_response({"order_id": order_id, "label": plan["label"], "price": plan["price"]})
 
     # ---------------- Verification ----------------
 
@@ -964,6 +1095,8 @@ def build_dashboard_routes(
     app.router.add_patch("/api/me/idcardcolor", api_patch_idcardcolor)
     app.router.add_patch("/api/me/idcardbg", api_patch_idcardbg)
     app.router.add_get("/api/payment-methods", api_get_payment_methods)
+    app.router.add_get("/api/premium/plans", api_get_premium_plans)
+    app.router.add_get("/api/payment-methods/qris", api_get_qris_image)
     app.router.add_post("/api/premium/order", api_post_premium_order)
     app.router.add_get("/api/guilds/{guild_id}/leveling", api_get_leveling)
     app.router.add_patch("/api/guilds/{guild_id}/leveling", api_patch_leveling)
@@ -1263,7 +1396,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .tix-preview-caption{ font-size:12px; color:var(--muted-2); text-align:center; padding:8px 0 2px; }
 
   /* ---------- Checkout ---------- */
-  .checkout-panel{ max-width:520px; }
+  .checkout-panel{ max-width:560px; }
   .order-summary{ border:1px solid var(--line); border-radius:10px; overflow:hidden; margin-bottom:24px; }
   .order-row{ display:flex; align-items:center; justify-content:space-between; padding:12px 16px; font-size:14px; border-bottom:1px solid var(--line); background:var(--surface-2); }
   .order-row:last-child{ border-bottom:none; }
@@ -1277,8 +1410,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .pay-method{ background:var(--surface-2); border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin-bottom:10px; }
   .pay-method-name{ font-weight:600; font-size:14px; margin-bottom:6px; }
   .pay-method-info{ font-size:13px; color:var(--muted); line-height:1.5; }
-  .pay-qris-img{ max-width:180px; border-radius:6px; display:block; margin-bottom:8px; }
-  .checkout-status{ font-size:13px; margin-top:10px; }
+  .checkout-status{ font-size:13.5px; margin-top:10px; color:var(--muted-2); }
   .checkout-status.err{ color:#f0788a; }
   .order-done{ text-align:center; padding:20px 0; }
   .order-done-icon{ width:52px; height:52px; border-radius:50%; background:var(--ok-soft); color:var(--ok); font-size:24px; display:flex; align-items:center; justify-content:center; margin:0 auto 16px; }
@@ -1349,6 +1481,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .sys-item.disabled{ opacity:0.4; cursor:not-allowed; }
   /* Inline-styled controls inside the JS templates (they hard-code the old font and a 6px radius) */
   select[style*="Outfit"], input[style*="Outfit"], textarea[style*="Outfit"]{ font-family:var(--font-ui) !important; background:var(--void) !important; border-color:var(--line-2) !important; border-radius:8px !important; font-size:14.5px !important; }
+  /* ---------- Checkout steps ---------- */
+  .co-step{ margin-top:24px; padding-top:22px; border-top:1px solid var(--line); }
+  .co-step-head{ display:flex; gap:14px; align-items:flex-start; margin-bottom:16px; }
+  .co-step-num{ width:26px; height:26px; border-radius:50%; background:var(--accent-soft); color:var(--crimson-bright); font-weight:700; font-size:13px; display:flex; align-items:center; justify-content:center; flex-shrink:0; margin-top:1px; }
+  .co-step-head h2{ font-size:16px; margin-bottom:2px; }
+  .co-step-head p{ font-size:13.5px; color:var(--muted); line-height:1.5; }
+  .co-kv{ display:flex; align-items:center; gap:10px; padding:8px 0; border-top:1px solid var(--line); font-size:14px; }
+  .co-kv-label{ width:118px; flex-shrink:0; font-size:13px; color:var(--muted); }
+  .co-kv-value{ flex:1; min-width:0; overflow-wrap:anywhere; font-weight:600; }
+  @media (max-width:520px){ .co-kv{ flex-wrap:wrap; row-gap:2px; } .co-kv-label{ width:100%; } }
+  .co-copy{ background:transparent; border:1px solid var(--line-2); color:var(--ink-2); border-radius:6px; font-family:var(--font-ui); font-size:12.5px; font-weight:600; padding:4px 10px; cursor:pointer; }
+  .co-copy:hover{ background:var(--surface-3); }
+  .qris-open{ display:block; background:#fff; border:none; border-radius:10px; padding:10px; cursor:zoom-in; margin:6px 0 12px; }
+  .pay-qris-img{ display:block; width:220px; max-width:100%; height:auto; }
+  .qris-actions{ display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  .qris-actions .pay-method-info{ flex:1; min-width:180px; }
+  .proof-drop{ width:100%; display:flex; flex-direction:column; align-items:center; gap:4px; padding:26px 16px; background:var(--void); border:1px dashed var(--line-3); border-radius:10px; color:var(--ink); cursor:pointer; font-family:var(--font-ui); transition:border-color .15s ease, background .15s ease; }
+  .proof-drop:hover{ border-color:var(--crimson); background:var(--accent-soft); }
+  .proof-drop-title{ font-weight:600; font-size:14.5px; }
+  .proof-drop-sub{ font-size:13px; color:var(--muted-2); }
+  .proof-drop[hidden], .proof-preview[hidden]{ display:none; }
+  .proof-preview{ display:flex; gap:14px; align-items:center; background:var(--void); border:1px solid var(--line-2); border-radius:10px; padding:10px; }
+  .proof-preview img{ width:72px; height:72px; object-fit:cover; border-radius:8px; flex-shrink:0; background:var(--surface-3); }
+  .proof-meta{ min-width:0; display:flex; flex-direction:column; gap:4px; align-items:flex-start; }
+  .proof-name{ max-width:100%; font-size:13.5px; color:var(--ink-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .lightbox{ position:fixed; inset:0; z-index:400; background:rgba(5,5,6,0.88); display:flex; align-items:center; justify-content:center; padding:20px; cursor:zoom-out; }
+  .lightbox img{ max-width:min(92vw,560px); max-height:90vh; background:#fff; padding:14px; border-radius:12px; }
+  .order-done h2{ font-size:20px; }
+  .co-next{ text-align:left; margin:18px auto 0; max-width:380px; padding-left:18px; color:var(--muted); font-size:14px; line-height:1.6; }
+  .co-next li + li{ margin-top:6px; }
+  .co-done-actions{ display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-top:22px; }
 </style>
 </head>
 <body>
@@ -1478,111 +1641,203 @@ function renderLogin() {
 
 const PRODUCT_LABELS = { premium: 'Premium', noprefix: 'No-Prefix Only', badge: 'Custom Profile Badge' };
 
+function copyText(text, btn) {
+  const done = () => { const old = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = old; }, 1500); };
+  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(text).then(done, done); return; }
+  const t = document.createElement('textarea'); t.value = text; document.body.appendChild(t); t.select();
+  try { document.execCommand('copy'); } catch (e) {}
+  t.remove(); done();
+}
+
+function openLightbox(src) {
+  const lb = el(`<div class="lightbox" role="dialog" aria-label="QRIS code"><img src="${src}" alt="QRIS code"></div>`);
+  const close = () => { lb.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  lb.onclick = close;
+  document.addEventListener('keydown', onKey);
+  document.body.appendChild(lb);
+}
+
+// Screenshots straight from a phone can be several MB — shrink big ones in the browser first.
+async function shrinkProof(file) {
+  if (file.size <= 4 * 1024 * 1024) return file;
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 2000 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88));
+    return blob || file;
+  } catch (e) { return file; }
+}
+
+function buildPayMethod(key, v) {
+  const copyRow = (label, value) => `
+    <div class="co-kv"><span class="co-kv-label">${label}</span><span class="co-kv-value mono">${escHtml(value)}</span>
+    <button type="button" class="co-copy" data-copy="${escHtml(value)}">Copy</button></div>`;
+  if (key === 'qris') {
+    const node = el(`
+      <div class="pay-method">
+        <div class="pay-method-name">QRIS</div>
+        ${v.image_url ? `
+          <button type="button" class="qris-open" aria-label="Enlarge QRIS code"><img class="pay-qris-img" src="/api/payment-methods/qris" alt="QRIS code"></button>
+          <div class="qris-actions">
+            <a class="btn btn-ghost btn-sm" href="/api/payment-methods/qris?download=1" download>Download QRIS</a>
+            <span class="pay-method-info">Tap the code to enlarge it, or download it and scan it from your gallery.</span>
+          </div>` : ''}
+        ${v.info ? `<p class="pay-method-info" style="margin-top:8px;">${escHtml(v.info)}</p>` : ''}
+      </div>`);
+    const img = node.querySelector('.pay-qris-img');
+    if (img) {
+      img.onerror = () => { node.querySelector('.qris-open').replaceWith(el(`<p class="pay-method-info">The QRIS image couldn't load right now. Use another method or ask in the support server.</p>`)); const act = node.querySelector('.qris-actions'); if (act) act.remove(); };
+      node.querySelector('.qris-open').onclick = () => openLightbox('/api/payment-methods/qris');
+    }
+    return node;
+  }
+  if (key === 'bank') {
+    return el(`
+      <div class="pay-method">
+        <div class="pay-method-name">Bank transfer</div>
+        <div class="co-kv"><span class="co-kv-label">Bank</span><span class="co-kv-value">${escHtml(v.bank_name || '')}</span></div>
+        ${copyRow('Account number', v.account_number || '')}
+        <div class="co-kv"><span class="co-kv-label">Account name</span><span class="co-kv-value">${escHtml(v.account_name || '')}</span></div>
+      </div>`);
+  }
+  return el(`
+    <div class="pay-method">
+      <div class="pay-method-name">${escHtml(v.type || 'E-wallet')}</div>
+      ${copyRow('Number', v.number || '')}
+    </div>`);
+}
+
 async function renderCheckout(me) {
   app.innerHTML = '';
   const q = new URLSearchParams(window.location.search);
   const product = (q.get('product') || '').toLowerCase();
   const planId = q.get('plan') || '';
-  const planLabel = q.get('label') || '';
-  const price = q.get('price') || '';
+  const backLink = `<a class="back-link" href="https://vallentexs.web.id/pricing.html">&larr; Back to pricing</a>`;
 
-  if (!PRODUCT_LABELS[product] || !planId || !planLabel || !price) {
-    app.appendChild(el(`
-      <a class="back-link" href="https://vallentexs.web.id/pricing.html">&larr; Back to Pricing</a>
-      <div class="panel"><h2>Order not found</h2><p style="color:var(--muted);margin-top:8px;">This checkout link is missing some details. Head back to the pricing page and pick a plan again.</p></div>
-    `));
+  // Label and price always come from the server, never from the URL.
+  let plan = null;
+  try {
+    const pr = await api('/api/premium/plans');
+    if (pr.ok) { const plans = await pr.json(); plan = (plans[product] || {})[planId] || null; }
+  } catch (e) {}
+  if (!PRODUCT_LABELS[product] || !plan) {
+    app.appendChild(el(`${backLink}<div class="panel"><h2>Plan not found</h2><p style="color:var(--muted);margin-top:8px;">This checkout link doesn't match a plan. Go back to the pricing page and pick one again.</p></div>`));
     return;
   }
+  const planLabel = plan.label, price = plan.price;
 
-  app.appendChild(el(`<a class="back-link" href="https://vallentexs.web.id/pricing.html">&larr; Back to Pricing</a>`));
-  app.appendChild(el(`<h1 class="page-title">Checkout</h1><p class="page-sub">Confirm your order below. Payment is verified manually right now — you'll be notified in Discord once Premium is activated.</p>`));
+  app.appendChild(el(backLink));
+  app.appendChild(el(`<h1 class="page-title">Checkout</h1><p class="page-sub">Pay, upload your proof, and submit. We verify every order by hand, then activate it on your Discord account.</p>`));
 
   const card = el(`<div class="panel checkout-panel"></div>`);
   card.appendChild(el(`
     <div class="order-summary">
-      <div class="order-row"><span>Product</span><b>${PRODUCT_LABELS[product]}</b></div>
-      <div class="order-row"><span>Plan</span><b>${planLabel}</b></div>
-      <div class="order-row"><span>Buying as</span><b>${me.avatar ? `<img class="order-avatar" src="${me.avatar}">` : ''}${me.username}</b></div>
-      <div class="order-row order-total"><span>Total</span><b>$${price}</b></div>
-    </div>
-  `));
+      <div class="order-row"><span>Product</span><b>${escHtml(PRODUCT_LABELS[product])}</b></div>
+      <div class="order-row"><span>Plan</span><b>${escHtml(planLabel)}</b></div>
+      <div class="order-row"><span>Activated for</span><b>${me.avatar ? `<img class="order-avatar" src="${escHtml(me.avatar)}" alt="">` : ''}${escHtml(me.username)}</b></div>
+      <div class="order-row order-total"><span>Total</span><b>$${escHtml(price)}</b></div>
+    </div>`));
 
-  const payBox = el(`<div class="pay-methods"><div class="pay-loading">Loading payment options...</div></div>`);
-  card.appendChild(payBox);
+  // ---- Step 1: pay ----
+  const payBox = el(`<div class="pay-methods"><div class="pay-loading">Loading payment options…</div></div>`);
+  const step1 = el(`<section class="co-step"><div class="co-step-head"><span class="co-step-num">1</span><div><h2>Send the payment</h2><p>Pay the total above with any method below.</p></div></div></section>`);
+  step1.appendChild(payBox);
+  card.appendChild(step1);
 
-  const statusEl = el(`<div class="checkout-status"></div>`);
-  const submitBtn = el(`<button class="btn btn-primary btn-block">I've Paid — Submit Order</button>`);
-  const submitWrap = el(`<div style="margin-top:22px;"></div>`);
-  submitWrap.appendChild(submitBtn);
-  submitWrap.appendChild(statusEl);
-  card.appendChild(submitWrap);
+  // ---- Step 2: proof ----
+  let proofFile = null;
+  const fileInput = el(`<input type="file" accept="image/png,image/jpeg,image/webp" hidden>`);
+  const pickBtn = el(`<button type="button" class="proof-drop"><span class="proof-drop-title">Choose a screenshot</span><span class="proof-drop-sub">PNG, JPG or WEBP, up to 6 MB</span></button>`);
+  const preview = el(`<div class="proof-preview" hidden><img alt="Payment proof preview"><div class="proof-meta"><span class="proof-name"></span><button type="button" class="vf-link-btn">Change</button></div></div>`);
+  const step2 = el(`<section class="co-step"><div class="co-step-head"><span class="co-step-num">2</span><div><h2>Upload your proof</h2><p>A screenshot of the transfer. The amount, date and recipient should be visible.</p></div></div></section>`);
+  step2.appendChild(fileInput); step2.appendChild(pickBtn); step2.appendChild(preview);
+  card.appendChild(step2);
 
-  submitBtn.onclick = async () => {
-    submitBtn.disabled = true;
-    statusEl.textContent = 'Submitting...';
-    statusEl.className = 'checkout-status';
-    const res = await api('/api/premium/order', {
-      method: 'POST',
-      body: JSON.stringify({ product, plan_id: planId, plan_label: planLabel, price }),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      card.innerHTML = '';
-      card.appendChild(el(`
-        <div class="order-done">
-          <div class="order-done-icon">✓</div>
-          <h2>Order submitted</h2>
-          <p>Order <span class="mono">#${data.order_id}</span> for <b>${PRODUCT_LABELS[product]} — ${planLabel}</b> is in. We'll verify your payment and activate it on your account, then follow up in your Discord DMs.</p>
-          <a href="https://discord.gg/ahHan43mqe" class="btn btn-ghost" style="margin-top:16px;">Join Support Server</a>
-        </div>
-      `));
-    } else {
-      statusEl.textContent = data.error || 'Something went wrong — please try again or reach out on the support server.';
-      statusEl.className = 'checkout-status err';
-      submitBtn.disabled = false;
-    }
-  };
-
+  // ---- Step 3: submit ----
+  const submitBtn = el(`<button type="button" class="btn btn-primary btn-block" disabled>Submit order</button>`);
+  const statusEl = el(`<div class="checkout-status">Upload your proof to enable this button.</div>`);
+  const step3 = el(`<section class="co-step"><div class="co-step-head"><span class="co-step-num">3</span><div><h2>Submit your order</h2><p>We'll check your proof and DM you on Discord when it's activated. Keep your DMs open so you don't miss it.</p></div></div></section>`);
+  step3.appendChild(submitBtn); step3.appendChild(statusEl);
+  card.appendChild(step3);
   app.appendChild(card);
 
+  const setStatus = (text, cls) => { statusEl.textContent = text; statusEl.className = 'checkout-status' + (cls ? ' ' + cls : ''); };
+
+  const choose = () => fileInput.click();
+  pickBtn.onclick = choose;
+  preview.querySelector('.vf-link-btn').onclick = choose;
+  fileInput.onchange = () => {
+    const f = fileInput.files && fileInput.files[0];
+    if (!f) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type)) { setStatus('That file isn’t a PNG, JPG or WEBP image.', 'err'); return; }
+    if (f.size > 25 * 1024 * 1024) { setStatus('That image is too large. Pick a smaller screenshot.', 'err'); return; }
+    proofFile = f;
+    preview.querySelector('img').src = URL.createObjectURL(f);
+    preview.querySelector('.proof-name').textContent = f.name;
+    preview.hidden = false; pickBtn.hidden = true;
+    submitBtn.disabled = false;
+    setStatus('Ready to submit.', '');
+  };
+
+  function showDone(orderId) {
+    card.innerHTML = '';
+    card.appendChild(el(`
+      <div class="order-done">
+        <div class="order-done-icon">✓</div>
+        <h2>Order received</h2>
+        <p>Order <span class="mono">#${escHtml(orderId)}</span> for <b>${escHtml(PRODUCT_LABELS[product])} — ${escHtml(planLabel)}</b> is waiting for verification.</p>
+        <ul class="co-next">
+          <li>We check your proof by hand.</li>
+          <li>Once it's confirmed, your purchase is activated and you get a DM from VALLENT EXS.</li>
+          <li>Questions? Mention order #${escHtml(orderId)} in the support server.</li>
+        </ul>
+        <div class="co-done-actions">
+          <a href="/dashboard" class="btn btn-primary">Back to dashboard</a>
+          <a href="https://discord.gg/ahHan43mqe" class="btn btn-ghost">Support server</a>
+        </div>
+      </div>`));
+  }
+
+  let submitting = false;
+  submitBtn.onclick = async () => {
+    if (submitting || !proofFile) return;
+    submitting = true; submitBtn.disabled = true;
+    setStatus('Uploading your order…', '');
+    try {
+      const blob = await shrinkProof(proofFile);
+      const ext = blob.type === 'image/png' ? 'png' : (blob.type === 'image/webp' ? 'webp' : 'jpg');
+      const fd = new FormData();
+      fd.append('product', product); fd.append('plan_id', planId); fd.append('proof', blob, 'proof.' + ext);
+      const res = await fetch('/api/premium/order', { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'vallent-dashboard' }, body: fd });
+      let data = {};
+      try { data = await res.json(); } catch (e) {}
+      if (res.ok) { showDone(data.order_id); return; }
+      setStatus(data.error || 'Something went wrong. Please try again or ask in the support server.', 'err');
+    } catch (e) {
+      setStatus('Network problem. Check your connection and try again.', 'err');
+    }
+    submitting = false; submitBtn.disabled = !proofFile;
+  };
+
+  // ---- payment methods (loaded last so the page is usable immediately) ----
   const pmRes = await api('/api/payment-methods');
   payBox.innerHTML = '';
   if (!pmRes.ok) {
-    payBox.appendChild(el(`<p style="color:var(--muted);font-size:13px;">Couldn't load payment options — you can still submit your order and we'll follow up in Discord.</p>`));
+    payBox.appendChild(el(`<p class="pay-method-info">Couldn't load payment options. Ask in the <a href="https://discord.gg/ahHan43mqe" style="color:var(--crimson-bright);">support server</a> how to pay, then upload your proof here.</p>`));
     return;
   }
   const pm = await pmRes.json();
   const active = Object.entries(pm).filter(([, v]) => v && v.enabled);
   if (active.length === 0) {
-    payBox.appendChild(el(`<div class="pay-fallback">Payment options aren't set up on the site yet — submit your order below and reach out on the <a href="https://discord.gg/ahHan43mqe" style="color:var(--gold);">support server</a> to arrange payment directly.</div>`));
+    payBox.appendChild(el(`<div class="pay-fallback">Payment options aren't set up yet. Ask in the <a href="https://discord.gg/ahHan43mqe" style="color:var(--crimson-bright);">support server</a> how to pay, then upload your proof here.</div>`));
     return;
   }
-  payBox.appendChild(el(`<div class="custom-subhead" style="margin-top:0;">Pay with</div>`));
-  active.forEach(([key, v]) => {
-    if (key === 'qris') {
-      payBox.appendChild(el(`
-        <div class="pay-method">
-          <div class="pay-method-name">QRIS</div>
-          ${v.image_url ? `<img class="pay-qris-img" src="${v.image_url}">` : ''}
-          ${v.info ? `<p class="pay-method-info">${v.info}</p>` : ''}
-        </div>
-      `));
-    } else if (key === 'bank') {
-      payBox.appendChild(el(`
-        <div class="pay-method">
-          <div class="pay-method-name">Bank Transfer</div>
-          <p class="pay-method-info">${v.bank_name || ''} &middot; <span class="mono">${v.account_number || ''}</span> &middot; a.n. ${v.account_name || ''}</p>
-        </div>
-      `));
-    } else if (key === 'ewallet') {
-      payBox.appendChild(el(`
-        <div class="pay-method">
-          <div class="pay-method-name">${v.type || 'E-Wallet'}</div>
-          <p class="pay-method-info"><span class="mono">${v.number || ''}</span></p>
-        </div>
-      `));
-    }
-  });
+  active.forEach(([key, v]) => payBox.appendChild(buildPayMethod(key, v)));
+  payBox.querySelectorAll('.co-copy').forEach(b => { b.onclick = () => copyText(b.getAttribute('data-copy'), b); });
 }
 
 async function renderGuildPicker(me) {
