@@ -1935,8 +1935,20 @@ async def start_vote_webhook_server():
                     out[key] = dict(v)
                 return out
 
-            def _create_premium_order(uid: int, username: str, product: str, plan_id: str, plan_label: str, price: str) -> str:
+            def _create_premium_order(uid: int, username: str, product: str, plan_id: str, plan_label: str,
+                                      price: str, proof: Optional[bytes] = None, proof_ext: str = "png") -> str:
                 orders = cfg.setdefault("premium_orders", {})
+                # Anti-spam: the same person can't stack duplicate orders or pile up unverified ones.
+                mine = [o for o in orders.values() if o.get("uid") == uid and o.get("status", "pending") == "pending"]
+                if any(o.get("product") == product and o.get("plan_id") == plan_id for o in mine):
+                    raise ValueError(
+                        "You already have a pending order for this plan. Please wait for it to be verified — "
+                        "you'll get a DM from VALLENT EXS once it's done.")
+                if len(mine) >= 3:
+                    raise ValueError(
+                        "You already have 3 orders waiting to be verified. Please wait until they're processed "
+                        "before placing another one.")
+
                 order_id = f"{int(time.time())}{uid % 10000:04d}"
                 orders[order_id] = {
                     "uid": uid,
@@ -1945,6 +1957,7 @@ async def start_vote_webhook_server():
                     "plan_id": plan_id,
                     "plan_label": plan_label,
                     "price": price,
+                    "has_proof": bool(proof),
                     "status": "pending",
                     "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 }
@@ -1954,16 +1967,25 @@ async def start_vote_webhook_server():
                     try:
                         owner = bot.get_user(bot.owner_id) or await bot.fetch_user(bot.owner_id)
                         embed = discord.Embed(
-                            title="New Website Order",
+                            title="New website order — payment proof attached" if proof else "New website order",
                             description=(
-                                f"**{username}** (`{uid}`) just requested **{product.title()} — {plan_label}** "
-                                f"(${price}) from the website checkout.\n\nUse `premiumorders` to review, then "
-                                f"`grantpremium`/`noprefix` once payment is confirmed."
+                                f"<@{uid}> (**{username}**, `{uid}`) ordered **{product.title()} — {plan_label}** "
+                                f"for **${price}** from the website checkout.\n\n"
+                                f"Check the proof below. If the payment is real, grant access with "
+                                f"`grantpremium` / `noprefix`, then run `premiumorders done {order_id}` "
+                                f"(the buyer gets a DM). To reject it: `premiumorders cancel {order_id}`."
                             ),
                             color=COLOR_WARNING,
                         )
                         embed.add_field(name="Order ID", value=f"`{order_id}`")
-                        await owner.send(embed=embed)
+                        embed.add_field(name="Pending orders", value=str(sum(
+                            1 for o in orders.values() if o.get("status", "pending") == "pending")))
+                        kwargs = {}
+                        if proof:
+                            fname = f"proof-{order_id}.{proof_ext}"
+                            kwargs["file"] = discord.File(io.BytesIO(proof), filename=fname)
+                            embed.set_image(url=f"attachment://{fname}")
+                        await owner.send(embed=embed, **kwargs)
                     except Exception:
                         logging.warning("Failed to DM the bot owner about a new website premium order", exc_info=True)
 
@@ -7804,6 +7826,17 @@ async def pfx_paymentmethods(ctx, action: str = "", *, rest: str = ""):
             "Premium is still done by hand with `grantpremium`/`noprefix` after checking `premiumorders`."
         )))
 
+async def _dm_order_buyer(order: dict, embed: discord.Embed) -> str:
+    """Best-effort DM to whoever placed a website order. Returns a short note
+    for the owner saying whether the buyer was reached."""
+    try:
+        user = bot.get_user(int(order.get("uid"))) or await bot.fetch_user(int(order.get("uid")))
+        await user.send(embed=embed)
+        return "Buyer notified by DM."
+    except Exception:
+        logging.warning("Could not DM the buyer of website order %s", order.get("uid"), exc_info=True)
+        return "Couldn't DM the buyer (DMs closed) — tell them yourself."
+
 @bot.command(name="premiumorders", aliases=["porders"])
 @is_owner_or_staff()
 async def pfx_premiumorders(ctx, action: str = "", order_id: str = ""):
@@ -7818,14 +7851,27 @@ async def pfx_premiumorders(ctx, action: str = "", order_id: str = ""):
             return await ctx.send(embed=error_embed("Usage: `premiumorders done <order_id>` — order not found."))
         orders[order_id]["status"] = "fulfilled"
         save_config(cfg)
-        return await ctx.send(embed=success_embed(f"Order `{order_id}` marked as fulfilled."))
+        o = orders[order_id]
+        buyer_note = await _dm_order_buyer(o, discord.Embed(
+            title="Your order is activated",
+            description=(f"Order `{order_id}` — **{str(o.get('product','')).title()} · {o.get('plan_label','')}** — "
+                         f"has been verified and activated on your account. Thank you for supporting VALLENT EXS!"),
+            color=COLOR_SUCCESS))
+        return await ctx.send(embed=success_embed(f"Order `{order_id}` marked as fulfilled. {buyer_note}"))
 
     elif action == "cancel":
         if not order_id or order_id not in orders:
             return await ctx.send(embed=error_embed("Usage: `premiumorders cancel <order_id>` — order not found."))
         orders[order_id]["status"] = "cancelled"
         save_config(cfg)
-        return await ctx.send(embed=success_embed(f"Order `{order_id}` marked as cancelled."))
+        o = orders[order_id]
+        buyer_note = await _dm_order_buyer(o, discord.Embed(
+            title="Your order was not approved",
+            description=(f"Order `{order_id}` — **{str(o.get('product','')).title()} · {o.get('plan_label','')}** — "
+                         f"couldn't be verified, so it was cancelled. If you think this is a mistake, contact us in the "
+                         f"support server and mention the order ID."),
+            color=COLOR_ERROR))
+        return await ctx.send(embed=success_embed(f"Order `{order_id}` marked as cancelled. {buyer_note}"))
 
     else:
         pending = {oid: o for oid, o in orders.items() if o.get("status", "pending") == "pending"}
@@ -7836,6 +7882,7 @@ async def pfx_premiumorders(ctx, action: str = "", order_id: str = ""):
             lines.append(
                 f"`{oid}` — **{o.get('username','?')}** (`{o.get('uid','?')}`) — "
                 f"{str(o.get('product','')).title()} · {o.get('plan_label','?')} · ${o.get('price','?')}"
+                f"{' · proof sent' if o.get('has_proof') else ''}"
             )
         lines.append("\nUse `premiumorders done <order_id>` once you've verified payment and granted access.")
         await ctx.send(embed=info_embed(f"Pending Website Orders ({len(pending)})", "\n".join(lines)))
