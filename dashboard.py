@@ -3246,4 +3246,4 @@ async function boot() {
 boot();
 </script>
 </body>
-</html>"""w
+</html>"""
