@@ -1361,6 +1361,53 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .vf-embed-field-name{ font-size:11.5px; font-weight:700; color:var(--ink); margin-bottom:2px; }
   .vf-embed-field-value{ font-size:12px; color:var(--muted); word-break:break-word; }
   .vf-caption{ font-size:11px; color:var(--muted-2); text-align:center; margin-top:8px; }
+
+  /* ---------- Quick system switcher (phones / tablets) ----------
+     Below 900px the sidebar stacks above the content, so its menu used to
+     scroll away with the page and sit in a hidden horizontal strip. This
+     pill stays pinned under the header at any scroll position. */
+  .sys-bar, .sys-sheet{ display:none; }
+  @media (max-width:900px){
+    .app-sidebar .sidebar-label, .app-sidebar .sidebar-nav{ display:none; }
+    .app-sidebar{ padding:16px 20px; }
+    .sidebar-back{ margin-bottom:14px; }
+    .sidebar-guild-chip{ margin-bottom:0; }
+    .sys-bar{
+      display:flex; align-self:stretch; align-items:center; gap:4px; position:sticky; top:80px; z-index:40;
+      margin:12px 0 0; padding:5px; background:rgba(19,11,12,0.94); -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px);
+      border:1px solid var(--line-2); border-radius:14px; box-shadow:var(--shadow-sm);
+    }
+    .sys-sheet{ display:block; position:fixed; inset:0; z-index:45; }
+    .sys-sheet[hidden]{ display:none; }
+    .sys-sheet-backdrop{ position:absolute; inset:0; background:rgba(5,3,3,0.55); }
+    .sys-sheet-list{
+      position:absolute; left:20px; right:20px; display:grid; grid-template-columns:1fr 1fr; gap:6px; padding:10px;
+      overflow-y:auto; overscroll-behavior:contain; background:var(--surface); border:1px solid var(--line-2);
+      border-radius:14px; box-shadow:var(--shadow-lg);
+    }
+  }
+  @media (max-width:360px){ .sys-sheet-list{ grid-template-columns:1fr; } }
+  .sys-bar-main{
+    flex:1; min-width:0; display:flex; align-items:center; gap:10px; height:44px; padding:0 12px; border:none; border-radius:10px;
+    background:var(--surface-2); color:var(--ink); font-family:'Outfit',sans-serif; font-size:14px; font-weight:600; cursor:pointer;
+  }
+  .sys-bar-icon{ display:flex; flex-shrink:0; }
+  .sys-bar-icon svg{ width:17px; height:17px; display:block; }
+  .sys-bar-label{ flex:1; min-width:0; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .sys-bar-chev{ color:var(--muted-2); font-size:12px; flex-shrink:0; }
+  .sys-bar-arrow{
+    width:44px; height:44px; flex-shrink:0; border:none; border-radius:10px; background:transparent; color:var(--muted);
+    font-size:24px; line-height:1; cursor:pointer;
+  }
+  .sys-bar-arrow:active{ background:var(--surface-2); color:var(--ink); }
+  .sys-item{
+    display:flex; align-items:center; gap:10px; padding:12px; min-height:48px; border-radius:10px; border:1px solid var(--line);
+    background:var(--surface-2); color:var(--muted); font-family:'Outfit',sans-serif; font-size:13.5px; font-weight:500; cursor:pointer; text-align:left;
+  }
+  .sys-item svg{ width:16px; height:16px; flex-shrink:0; opacity:0.85; }
+  .sys-item-label{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .sys-item.active{ color:var(--ink); border-color:rgba(245,166,35,0.55); box-shadow:inset 2px 0 0 var(--gold); }
+  .sys-item.disabled{ opacity:0.4; cursor:not-allowed; }
 </style>
 </head>
 <body>
@@ -1847,9 +1894,13 @@ async function renderGuildEditor(guildId, me) {
       <div class="sidebar-item disabled">${iconSvg}<span class="sidebar-item-label">${label}</span><span class="sidebar-soon">Soon</span></div>
     `));
   }
-  function showSystem(key) {
+  function showSystem(key, opts) {
     sidebarNav.querySelectorAll('.sidebar-item').forEach(b => b.classList.toggle('active', b.getAttribute('data-target') === key));
     content.querySelectorAll('.content-panel').forEach(p => p.classList.toggle('active', p.getAttribute('data-panel') === key));
+    updateSysBar();
+    if (opts && opts.initial) return;
+    try { history.replaceState(null, '', '#' + key); } catch (_) {}
+    scrollToContentTop();
   }
   function makePanelPage(key, icon, title, subtitle, enabled, bodyHtml) {
     const pane = el(`
@@ -3137,7 +3188,102 @@ async function renderGuildEditor(guildId, me) {
   if (!vfData) {
   addSidebarComingSoon('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 12l2 2 4-4M7.5 3.5L12 2l4.5 1.5L18 8l-1 8-5 4-5-4-1-8z"/></svg>', 'Verification');
   }
-  showSystem('leveling');
+  // ---------------- Quick system switcher (phones / tablets) ----------------
+  // A pill pinned under the header: shows where you are, opens a one-tap list
+  // of every system, and has ‹ › to step through them. Hidden on desktop,
+  // where the sidebar is already sticky.
+  const sysBar = el(`
+    <div class="sys-bar" id="sysBar">
+      <button type="button" class="sys-bar-arrow" id="sysPrev" aria-label="Previous system">&lsaquo;</button>
+      <button type="button" class="sys-bar-main" id="sysBarBtn" aria-haspopup="true" aria-expanded="false">
+        <span class="sys-bar-icon" id="sysBarIcon"></span>
+        <span class="sys-bar-label" id="sysBarLabel"></span>
+        <span class="sidebar-dot off" id="sysBarDot"></span>
+        <span class="sys-bar-chev">&#9662;</span>
+      </button>
+      <button type="button" class="sys-bar-arrow" id="sysNext" aria-label="Next system">&rsaquo;</button>
+    </div>
+  `);
+  const sysSheet = el(`<div class="sys-sheet" id="sysSheet" hidden><div class="sys-sheet-backdrop"></div><div class="sys-sheet-list" role="menu"></div></div>`);
+  shell.insertBefore(sysBar, content);
+  shell.appendChild(sysSheet);
+
+  const sysItems = () => [...sidebarNav.querySelectorAll('.sidebar-item')];
+  function sysActiveKey() {
+    const a = sidebarNav.querySelector('.sidebar-item.active');
+    return a ? a.getAttribute('data-target') : null;
+  }
+  function updateSysBar() {
+    const a = sidebarNav.querySelector('.sidebar-item.active');
+    if (!a) return;
+    const svg = a.querySelector('svg');
+    const dot = a.querySelector('.sidebar-dot');
+    sysBar.querySelector('#sysBarIcon').innerHTML = svg ? svg.outerHTML : '';
+    sysBar.querySelector('#sysBarLabel').textContent = a.querySelector('.sidebar-item-label').textContent;
+    sysBar.querySelector('#sysBarDot').className = 'sidebar-dot ' + (dot && dot.classList.contains('on') ? 'on' : 'off');
+  }
+  // Dots flip when a system is enabled/disabled from its own page — keep the pill in sync.
+  new MutationObserver(updateSysBar).observe(sidebarNav, { subtree: true, attributes: true, attributeFilter: ['class'] });
+
+  function renderSysSheet() {
+    const list = sysSheet.querySelector('.sys-sheet-list');
+    list.innerHTML = '';
+    const activeKey = sysActiveKey();
+    sysItems().forEach(it => {
+      const key = it.getAttribute('data-target');
+      const label = it.querySelector('.sidebar-item-label').textContent;
+      const svg = it.querySelector('svg') ? it.querySelector('svg').outerHTML : '';
+      if (!key) {
+        list.appendChild(el(`<div class="sys-item disabled" aria-disabled="true">${svg}<span class="sys-item-label">${escHtml(label)}</span><span class="sidebar-soon">Soon</span></div>`));
+        return;
+      }
+      const dot = it.querySelector('.sidebar-dot');
+      const on = dot && dot.classList.contains('on');
+      const btn = el(`<button type="button" class="sys-item ${key === activeKey ? 'active' : ''}" role="menuitem">${svg}<span class="sys-item-label">${escHtml(label)}</span><span class="sidebar-dot ${on ? 'on' : 'off'}"></span></button>`);
+      btn.onclick = (e) => { e.stopPropagation(); closeSysSheet(); showSystem(key); };
+      list.appendChild(btn);
+    });
+  }
+  function openSysSheet() {
+    renderSysSheet();
+    const r = sysBar.getBoundingClientRect();
+    const list = sysSheet.querySelector('.sys-sheet-list');
+    list.style.top = (r.bottom + 8) + 'px';
+    list.style.maxHeight = Math.max(160, window.innerHeight - r.bottom - 24) + 'px';
+    sysSheet.hidden = false;
+    sysBar.querySelector('#sysBarBtn').setAttribute('aria-expanded', 'true');
+  }
+  function closeSysSheet() {
+    sysSheet.hidden = true;
+    sysBar.querySelector('#sysBarBtn').setAttribute('aria-expanded', 'false');
+  }
+  function stepSystem(dir) {
+    const keys = sysItems().map(i => i.getAttribute('data-target')).filter(Boolean);
+    const i = keys.indexOf(sysActiveKey());
+    if (i < 0 || keys.length < 2) return;
+    showSystem(keys[(i + dir + keys.length) % keys.length]);
+  }
+  // After switching, bring the top of the new page into view — otherwise you
+  // land wherever the previous (taller or shorter) page happened to be scrolled.
+  function scrollToContentTop() {
+    const barVisible = sysBar.offsetParent !== null;
+    const offset = 72 + (barVisible ? sysBar.offsetHeight + 20 : 0) + 8;
+    const delta = content.getBoundingClientRect().top - offset;
+    if (delta < 0) window.scrollTo({ top: window.pageYOffset + delta, behavior: 'auto' });
+  }
+
+  sysBar.querySelector('#sysBarBtn').onclick = (e) => { e.stopPropagation(); if (sysSheet.hidden) openSysSheet(); else closeSysSheet(); };
+  sysBar.querySelector('#sysPrev').onclick = (e) => { e.stopPropagation(); stepSystem(-1); };
+  sysBar.querySelector('#sysNext').onclick = (e) => { e.stopPropagation(); stepSystem(1); };
+  // Close on tap-outside / Esc only — never on scroll, so the list stays scrollable on small screens.
+  sysSheet.querySelector('.sys-sheet-backdrop').onclick = closeSysSheet;
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && sysSheet.isConnected && !sysSheet.hidden) closeSysSheet(); });
+
+  // Remember where you were: re-renders (e.g. after posting a panel) and reloads
+  // land back on the same system instead of jumping to the first one.
+  const hashKey = (window.location.hash || '').replace('#', '');
+  const hashItem = sysItems().find(b => b.getAttribute('data-target') === hashKey);
+  showSystem(hashItem ? hashKey : 'leveling', { initial: true });
 }
 
 async function boot() {
