@@ -1992,6 +1992,111 @@ async def start_vote_webhook_server():
                 asyncio.create_task(_notify_owner())
                 return order_id
 
+            # ── Auto-Response / Welcome callbacks (dashboard) ─────────────
+            AUTORESPONSE_LIMIT = 100
+
+            def _get_autoresponse(guild_id: int) -> dict:
+                gc = guild_cfg(cfg, guild_id)
+                return {
+                    "enabled": bool(gc.get("autoresponses_enabled", True)),
+                    "limit": AUTORESPONSE_LIMIT,
+                    "entries": [
+                        {"key": k, "trigger": v.get("trigger", k), "response": v.get("response", ""),
+                         "match": v.get("match", "contains"), "case_sensitive": bool(v.get("case_sensitive"))}
+                        for k, v in (gc.get("autoresponses") or {}).items()
+                    ],
+                }
+
+            def _set_autoresponse_enabled(guild_id: int, enabled: bool) -> None:
+                guild_cfg(cfg, guild_id)["autoresponses_enabled"] = bool(enabled)
+                save_config(cfg)
+
+            def _upsert_autoresponse(guild_id: int, trigger: str, response: str, match: str, case_sensitive: bool) -> Optional[str]:
+                trigger, response = trigger.strip(), response.strip()
+                if not trigger or len(trigger) > 100:
+                    return "The trigger must be 1–100 characters."
+                if not response or len(response) > 1500:
+                    return "The response must be 1–1500 characters."
+                if match not in ("contains", "exact", "startswith"):
+                    return "Unknown match type."
+                entries = guild_cfg(cfg, guild_id).setdefault("autoresponses", {})
+                key = trigger.lower()
+                if key not in entries and len(entries) >= AUTORESPONSE_LIMIT:
+                    return f"You've reached the limit of {AUTORESPONSE_LIMIT} auto-responses."
+                entries[key] = {"trigger": trigger, "response": response, "match": match, "case_sensitive": bool(case_sensitive)}
+                save_config(cfg)
+                return None
+
+            def _delete_autoresponse(guild_id: int, key: str) -> None:
+                entries = guild_cfg(cfg, guild_id).setdefault("autoresponses", {})
+                if entries.pop(key, None) is not None:
+                    save_config(cfg)
+
+            def _get_welcome(guild_id: int) -> dict:
+                gc = guild_cfg(cfg, guild_id)
+                out = {}
+                for sec, defaults in WELCOME_DEFAULTS.items():
+                    cur = {**defaults, **(gc.get(sec) or {})}
+                    cur["channel_id"] = str(cur["channel_id"]) if cur.get("channel_id") else None
+                    out[sec] = cur
+                return out
+
+            def _set_welcome(guild_id: int, section: str, update: dict) -> Optional[str]:
+                if section not in WELCOME_DEFAULTS:
+                    return "Unknown section."
+                guild = bot.get_guild(guild_id)
+                if not guild:
+                    return "Server not found."
+                gc = guild_cfg(cfg, guild_id)
+                cur = {**WELCOME_DEFAULTS[section], **(gc.get(section) or {})}
+                if "channel_id" in update:
+                    if update["channel_id"]:
+                        ch = guild.get_channel(int(update["channel_id"]))
+                        if not isinstance(ch, discord.TextChannel):
+                            return "Pick a text channel."
+                        perms = ch.permissions_for(guild.me)
+                        if not (perms.view_channel and perms.send_messages):
+                            return f"I can't send messages in #{ch.name} — give me access there first."
+                        cur["channel_id"] = ch.id
+                    else:
+                        cur["channel_id"] = None
+                if "message" in update:
+                    msg = str(update["message"]).strip()
+                    if not msg or len(msg) > 1500:
+                        return "The message must be 1–1500 characters."
+                    cur["message"] = msg
+                if "title" in update:
+                    title = str(update["title"]).strip()
+                    if len(title) > 100:
+                        return "The embed title can be at most 100 characters."
+                    cur["title"] = title
+                if "color" in update:
+                    color = str(update["color"]).strip()
+                    if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                        return "The color must look like #cf2a43."
+                    cur["color"] = color.lower()
+                if "embed" in update:
+                    cur["embed"] = bool(update["embed"])
+                if "enabled" in update:
+                    cur["enabled"] = bool(update["enabled"])
+                if cur["enabled"] and not cur["channel_id"]:
+                    return "Choose a channel before turning this on."
+                gc[section] = cur
+                save_config(cfg)
+                return None
+
+            async def _send_welcome_test(guild_id: int, section: str, uid: int) -> Optional[str]:
+                guild = bot.get_guild(guild_id)
+                if not guild or section not in WELCOME_DEFAULTS:
+                    return "Server not found."
+                member = guild.get_member(uid)
+                if member is None:
+                    try:
+                        member = await guild.fetch_member(uid)
+                    except Exception:
+                        return "You need to be a member of this server to send a preview."
+                return await _send_member_message(member, section, preview=True)
+
             dashboard.build_dashboard_routes(
                 app,
                 client_id=str(bot.user.id),
@@ -2031,6 +2136,13 @@ async def start_vote_webhook_server():
                 set_profile_background=_set_profile_background,
                 get_payment_methods=_dashboard_get_payment_methods,
                 create_premium_order=_create_premium_order,
+                get_autoresponse=_get_autoresponse,
+                set_autoresponse_enabled=_set_autoresponse_enabled,
+                upsert_autoresponse=_upsert_autoresponse,
+                delete_autoresponse=_delete_autoresponse,
+                get_welcome=_get_welcome,
+                set_welcome=_set_welcome,
+                send_welcome_test=_send_welcome_test,
             )
             print(f"[{BOT_NAME}] Web dashboard live at {DASHBOARD_REDIRECT_URI.rsplit('/auth/', 1)[0]}/dashboard")
         elif DASHBOARD_CLIENT_SECRET:
@@ -3946,9 +4058,59 @@ async def on_message(message: discord.Message):
 # GIVEAWAY — REACTION HANDLER
 # ══════════════════════════════════════════════════════════════════
 
+# ── WELCOME / GOODBYE ────────────────────────────────────────────
+WELCOME_DEFAULTS = {
+    "welcome": {"enabled": False, "channel_id": None, "embed": True, "title": "Welcome!", "color": "#cf2a43",
+                "message": "Welcome to **{server}**, {mention}! You are member #{count}."},
+    "goodbye": {"enabled": False, "channel_id": None, "embed": False, "title": "Goodbye", "color": "#8a8591",
+                "message": "**{user}** has left **{server}**."},
+}
+
+def _render_member_text(template: str, member: discord.Member) -> str:
+    """Plain replace (not str.format) so a stray brace in a custom message can never raise."""
+    return (template.replace("{mention}", member.mention)
+                    .replace("{user}", member.display_name)
+                    .replace("{server}", member.guild.name)
+                    .replace("{count}", f"{member.guild.member_count:,}"))
+
+async def _send_member_message(member: discord.Member, section: str, preview: bool = False) -> Optional[str]:
+    """Posts the configured welcome/goodbye message. Normal events swallow every
+    failure (a broken channel must never break joins/leaves); a dashboard preview
+    returns a readable error string instead."""
+    try:
+        sc = {**WELCOME_DEFAULTS[section], **(guild_cfg(cfg, member.guild.id).get(section) or {})}
+        if not preview and (member.bot or not sc.get("enabled")):
+            return None
+        channel = member.guild.get_channel(int(sc["channel_id"])) if sc.get("channel_id") else None
+        if not isinstance(channel, discord.TextChannel):
+            return "Choose a channel for this message first."
+        text = _render_member_text(sc["message"], member)
+        mentions = discord.AllowedMentions(users=[member] if (section == "welcome" and not preview) else False,
+                                           roles=False, everyone=False)
+        if sc.get("embed"):
+            try:
+                color = discord.Color(int(str(sc.get("color") or "#cf2a43").lstrip("#"), 16))
+            except ValueError:
+                color = discord.Color(0xCF2A43)
+            embed = discord.Embed(title=_render_member_text(sc.get("title") or "", member)[:256] or None, description=text, color=color)
+            embed.set_thumbnail(url=member.display_avatar.url)
+            if preview:
+                embed.set_footer(text="Preview sent from the dashboard")
+            await channel.send(content=member.mention if (section == "welcome" and not preview) else None,
+                               embed=embed, allowed_mentions=mentions)
+        else:
+            await channel.send(text + ("\n-# Preview sent from the dashboard" if preview else ""), allowed_mentions=mentions)
+        return None
+    except discord.Forbidden:
+        return "I can't send messages in that channel — check my permissions there."
+    except Exception:
+        logging.warning("Failed to send %s message in guild %s", section, member.guild.id, exc_info=True)
+        return "Something went wrong while sending the message."
+
 @bot.event
 async def on_member_remove(member: discord.Member):
-    """Revoke the USER badge when a user leaves the support server."""
+    """Goodbye message for every server; revoke the USER badge when a user leaves the support server."""
+    asyncio.create_task(_send_member_message(member, "goodbye"))
     support_server_id = int(os.getenv("SUPPORT_SERVER_ID", "0"))
     if member.guild.id != support_server_id:
         return
@@ -5681,7 +5843,7 @@ async def pfx_automod(ctx, sub: str = "", *, rest: str = ""):
             rule = await ctx.guild.create_automod_rule(
                 name=f"{BOT_NAME} — Blocked Content",
                 event_type=discord.AutoModRuleEventType.message_send,
-                trigger=discord.AutoModTrigger(type=discord.AutoModRuleTriggerType.keyword, presets=discord.AutoModPresets(profanity=True, sexual_content=True, slurs=True)),
+                trigger=discord.AutoModTrigger(presets=discord.AutoModPresets(profanity=True, sexual_content=True, slurs=True)),
                 actions=actions,
                 enabled=True,
                 reason=f"[{BOT_NAME}] AutoMod setup"
@@ -10097,6 +10259,7 @@ bot.tree.add_command(tickettype_group)
 
 @bot.event
 async def on_member_join(member: discord.Member):
+    asyncio.create_task(_send_member_message(member, "welcome"))
     # Verification runs for ANY guild that has it configured & enabled —
     # deliberately placed before the support-server-only return below,
     # since that early return only gates the badge/welcome-DM logic.
