@@ -45,6 +45,7 @@ from typing import Callable, Optional, Awaitable
 from urllib.parse import urlencode
 
 import aiohttp
+import discord
 from aiohttp import web
 
 log = logging.getLogger("dashboard")
@@ -167,6 +168,13 @@ def build_dashboard_routes(
     set_profile_background: Callable[[int, Optional[str]], Optional[str]],
     get_payment_methods: Callable[[], dict],
     create_premium_order: Callable[..., str],
+    get_autoresponse: Callable[[int], dict],
+    set_autoresponse_enabled: Callable[[int, bool], None],
+    upsert_autoresponse: Callable[[int, str, str, str, bool], Optional[str]],
+    delete_autoresponse: Callable[[int, str], None],
+    get_welcome: Callable[[int], dict],
+    set_welcome: Callable[[int, str, dict], Optional[str]],
+    send_welcome_test: Callable[[int, str, int], Awaitable[Optional[str]]],
 ) -> None:
     """Registers every /auth, /dashboard, and /api route onto the shared
     aiohttp `app` (the same one the top.gg webhook runs on). Everything
@@ -231,6 +239,13 @@ def build_dashboard_routes(
       - get_payment_methods() -> {"qris": {...}, "bank": {...}, "ewallet": {...}} — only the enabled
         ones (and only their display fields) are meant to reach the client; the bot owner configures
         these themselves once real payment is wired up.
+      - get_autoresponse(guild_id) -> {"enabled", "limit", "entries": [{"key","trigger","response","match","case_sensitive"}]};
+        set_autoresponse_enabled(guild_id, bool); upsert_autoresponse(guild_id, trigger, response, match,
+        case_sensitive) -> error|None; delete_autoresponse(guild_id, key).
+      - get_welcome(guild_id) -> {"welcome": {...}, "goodbye": {...}} (each: enabled, channel_id, embed, title,
+        color, message); set_welcome(guild_id, section, partial dict) -> error|None;
+        send_welcome_test(guild_id, section, user_id) -> ASYNC, posts a preview using the caller as the member.
+      - (Overview and AutoMod need no callbacks: they read/act on Discord directly through get_bot().)
       - create_premium_order(uid, username, product, plan_id, plan_label, price, proof, proof_ext)
         -> order_id (str). Called once a logged-in user submits the checkout form on
         /dashboard/checkout. `plan_label`/`price` come from PRICING above (never from the client);
@@ -1085,6 +1100,330 @@ def build_dashboard_routes(
     async def serve_dashboard_shell(request: web.Request) -> web.Response:
         return web.Response(text=DASHBOARD_HTML, content_type="text/html")
 
+    # ---------------- Overview ----------------
+    _BOT_PERMS = [
+        ("manage_roles",     "Manage Roles",      "level rewards, verification and role tools"),
+        ("manage_channels",  "Manage Channels",   "creating ticket channels and verification setup"),
+        ("manage_messages",  "Manage Messages",   "antispam cleanup and message tools"),
+        ("kick_members",     "Kick Members",      "kick punishments"),
+        ("ban_members",      "Ban Members",       "ban punishments"),
+        ("moderate_members", "Timeout Members",   "timeout punishments"),
+        ("view_audit_log",   "View Audit Log",    "Anti-Nuke detection"),
+        ("manage_guild",     "Manage Server",     "creating AutoMod rules"),
+        ("embed_links",      "Embed Links",       "panels and embedded messages"),
+    ]
+
+    def _guild_or_404(guild_id: str):
+        guild = get_bot().get_guild(int(guild_id))
+        if guild is None:
+            return None, web.json_response({"error": "guild_not_found"}, status=404)
+        return guild, None
+
+    async def api_get_overview(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        guild, err = _guild_or_404(guild_id)
+        if err:
+            return err
+        me = guild.me
+        perms = me.guild_permissions
+        return web.json_response({
+            "name": guild.name,
+            "member_count": guild.member_count or 0,
+            "channel_count": len([c for c in guild.channels if not isinstance(c, discord.CategoryChannel)]),
+            "role_count": max(len(guild.roles) - 1, 0),
+            "bot_top_role": me.top_role.name,
+            "roles_above_bot": sum(1 for r in guild.roles if r.position > me.top_role.position),
+            "permissions": [
+                {"key": key, "label": label, "why": why, "ok": bool(perms.administrator or getattr(perms, key))}
+                for key, label, why in _BOT_PERMS
+            ],
+        })
+
+    # ---------------- Auto-Response ----------------
+    async def api_get_autoresponse(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        return web.json_response(get_autoresponse(int(guild_id)))
+
+    async def api_patch_autoresponse(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+        if "enabled" in body:
+            set_autoresponse_enabled(int(guild_id), bool(body["enabled"]))
+        return web.json_response(get_autoresponse(int(guild_id)))
+
+    async def api_post_autoresponse_entry(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        try:
+            body = await request.json()
+            trigger, response = str(body["trigger"]), str(body["response"])
+            match = str(body.get("match", "contains"))
+            case_sensitive = bool(body.get("case_sensitive", False))
+        except Exception:
+            return web.json_response({"error": "invalid_request"}, status=400)
+        error = upsert_autoresponse(int(guild_id), trigger, response, match, case_sensitive)
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response(get_autoresponse(int(guild_id)))
+
+    async def api_delete_autoresponse_entry(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        key = request.query.get("key", "")
+        if not key:
+            return web.json_response({"error": "missing_key"}, status=400)
+        delete_autoresponse(int(guild_id), key)
+        return web.json_response(get_autoresponse(int(guild_id)))
+
+    # ---------------- AutoMod (Discord's native rules) ----------------
+    _AM_KINDS = {
+        discord.AutoModRuleTriggerType.keyword_preset: ("profanity", "Profanity & slurs filter"),
+        discord.AutoModRuleTriggerType.keyword:        ("keywords", "Blocked words"),
+        discord.AutoModRuleTriggerType.mention_spam:   ("mention_spam", "Mention spam"),
+        discord.AutoModRuleTriggerType.spam:           ("spam", "Spam content"),
+        discord.AutoModRuleTriggerType.harmful_link:   ("links", "Harmful links"),
+    }
+
+    def _automod_rule_json(rule, bot_id: int) -> dict:
+        kind, label = _AM_KINDS.get(rule.trigger.type, ("other", "Other"))
+        if kind == "keywords":
+            n = len(rule.trigger.keyword_filter or []) + len(rule.trigger.regex_patterns or [])
+            summary = f"{n} blocked word{'s' if n != 1 else ''} or pattern{'s' if n != 1 else ''}"
+        elif kind == "profanity":
+            p = rule.trigger.presets
+            names = [n for n, on in (("profanity", p.profanity), ("sexual content", p.sexual_content), ("slurs", p.slurs)) if on] if p else []
+            summary = "Blocks " + (", ".join(names) if names else "preset words")
+        elif kind == "mention_spam":
+            summary = f"Blocks messages with more than {rule.trigger.mention_limit} mentions"
+        else:
+            summary = "Managed in Server Settings"
+        return {
+            "id": str(rule.id), "name": rule.name, "enabled": bool(rule.enabled),
+            "kind": kind, "kind_label": label, "summary": summary,
+            "mine": rule.creator_id == bot_id,
+            "alert_channel_id": next((str(a.channel_id) for a in rule.actions if a.channel_id), None),
+        }
+
+    async def _automod_state(guild) -> dict:
+        can_manage = bool(guild.me.guild_permissions.manage_guild)
+        rules = []
+        if can_manage:
+            try:
+                rules = [_automod_rule_json(r, guild.me.id) for r in await guild.fetch_automod_rules()]
+            except discord.HTTPException:
+                can_manage = False
+        return {"can_manage": can_manage, "rules": rules}
+
+    async def api_get_automod(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        guild, err = _guild_or_404(guild_id)
+        if err:
+            return err
+        return web.json_response(await _automod_state(guild))
+
+    async def api_post_automod(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        sess, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        guild, err = _guild_or_404(guild_id)
+        if err:
+            return err
+        if not guild.me.guild_permissions.manage_guild:
+            return web.json_response({"error": "Give the bot the Manage Server permission first."}, status=400)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+        kind = str(body.get("kind", ""))
+        name = str(body.get("name") or "").strip()[:100]
+        if kind == "profanity":
+            trigger = discord.AutoModTrigger(presets=discord.AutoModPresets(profanity=True, sexual_content=True, slurs=True))
+            name = name or "VALLENT EXS — Profanity filter"
+        elif kind == "keywords":
+            raw = body.get("keywords") or []
+            words = []
+            for w in (raw if isinstance(raw, list) else str(raw).replace(",", "\n").split("\n")):
+                w = str(w).strip()
+                if w and w.lower() not in [x.lower() for x in words]:
+                    words.append(w)
+            if not words:
+                return web.json_response({"error": "Add at least one word to block."}, status=400)
+            if len(words) > 100 or any(len(w) > 60 for w in words):
+                return web.json_response({"error": "Use up to 100 words, each at most 60 characters."}, status=400)
+            trigger = discord.AutoModTrigger(keyword_filter=words)
+            name = name or "VALLENT EXS — Blocked words"
+        elif kind == "mention_spam":
+            try:
+                limit = int(body.get("mention_limit"))
+            except (TypeError, ValueError):
+                limit = 0
+            if not 1 <= limit <= 50:
+                return web.json_response({"error": "The mention limit must be between 1 and 50."}, status=400)
+            trigger = discord.AutoModTrigger(mention_limit=limit)
+            name = name or "VALLENT EXS — Mention spam"
+        else:
+            return web.json_response({"error": "Unknown rule type."}, status=400)
+
+        block_message = str(body.get("block_message") or "").strip()
+        if len(block_message) > 150:
+            return web.json_response({"error": "The block message can be at most 150 characters."}, status=400)
+        actions = [discord.AutoModRuleAction(custom_message=block_message or None)]
+        alert = body.get("alert_channel_id")
+        if alert:
+            ch = guild.get_channel(int(alert)) if str(alert).isdigit() else None
+            if not isinstance(ch, discord.TextChannel):
+                return web.json_response({"error": "Pick a text channel for alerts."}, status=400)
+            actions.append(discord.AutoModRuleAction(channel_id=ch.id))
+        try:
+            await guild.create_automod_rule(
+                name=name, event_type=discord.AutoModRuleEventType.message_send, trigger=trigger,
+                actions=actions, enabled=True, reason=f"Dashboard — {sess['username']}")
+        except discord.Forbidden:
+            return web.json_response({"error": "Discord refused: the bot lacks permission to manage AutoMod."}, status=400)
+        except discord.HTTPException as exc:
+            return web.json_response({"error": f"Discord rejected the rule: {exc.text or 'invalid settings'}"}, status=400)
+        return web.json_response(await _automod_state(guild))
+
+    async def _automod_mine_or_error(guild, rule_id: str):
+        try:
+            rule = await guild.fetch_automod_rule(int(rule_id))
+        except (ValueError, discord.HTTPException):
+            return None, web.json_response({"error": "Rule not found."}, status=404)
+        if rule.creator_id != guild.me.id:
+            return None, web.json_response({"error": "This rule wasn't created by the bot. Manage it in Server Settings → AutoMod."}, status=403)
+        return rule, None
+
+    async def api_patch_automod(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        sess, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        guild, err = _guild_or_404(guild_id)
+        if err:
+            return err
+        try:
+            body = await request.json()
+            enabled = bool(body["enabled"])
+        except Exception:
+            return web.json_response({"error": "invalid_request"}, status=400)
+        rule, err = await _automod_mine_or_error(guild, request.match_info["rule_id"])
+        if err:
+            return err
+        try:
+            await rule.edit(enabled=enabled, reason=f"Dashboard — {sess['username']}")
+        except discord.HTTPException as exc:
+            return web.json_response({"error": f"Discord rejected the change: {exc.text or 'try again'}"}, status=400)
+        return web.json_response(await _automod_state(guild))
+
+    async def api_delete_automod(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        sess, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        guild, err = _guild_or_404(guild_id)
+        if err:
+            return err
+        rule, err = await _automod_mine_or_error(guild, request.match_info["rule_id"])
+        if err:
+            return err
+        try:
+            await rule.delete(reason=f"Dashboard — {sess['username']}")
+        except discord.HTTPException as exc:
+            return web.json_response({"error": f"Discord rejected the change: {exc.text or 'try again'}"}, status=400)
+        return web.json_response(await _automod_state(guild))
+
+    # ---------------- Welcome / Goodbye ----------------
+    _welcome_test_last: dict = {}
+
+    async def api_get_welcome(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        return web.json_response(get_welcome(int(guild_id)))
+
+    async def api_patch_welcome(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        try:
+            body = await request.json()
+            section = str(body["section"])
+        except Exception:
+            return web.json_response({"error": "invalid_request"}, status=400)
+        update = {}
+        for field in ("enabled", "embed"):
+            if field in body:
+                update[field] = bool(body[field])
+        for field in ("message", "title", "color"):
+            if field in body:
+                update[field] = str(body[field])
+        if "channel_id" in body:
+            cid = body["channel_id"]
+            if cid and not str(cid).isdigit():
+                return web.json_response({"error": "invalid_channel"}, status=400)
+            update["channel_id"] = str(cid) if cid else None
+        error = set_welcome(int(guild_id), section, update)
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response(get_welcome(int(guild_id)))
+
+    async def api_post_welcome_test(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        sess, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        try:
+            section = str((await request.json())["section"])
+        except Exception:
+            return web.json_response({"error": "invalid_request"}, status=400)
+        now = time.time()
+        if now - _welcome_test_last.get((guild_id, section), 0) < 10:
+            return web.json_response({"error": "Wait a few seconds before sending another preview."}, status=429)
+        _welcome_test_last[(guild_id, section)] = now
+        error = await send_welcome_test(int(guild_id), section, int(sess["uid"]))
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response({"ok": True})
+
+
     app.router.add_get("/auth/discord/login", handle_login)
     app.router.add_get("/auth/discord/callback", handle_callback)
     app.router.add_get("/auth/discord/logout", handle_logout)
@@ -1098,6 +1437,18 @@ def build_dashboard_routes(
     app.router.add_get("/api/premium/plans", api_get_premium_plans)
     app.router.add_get("/api/payment-methods/qris", api_get_qris_image)
     app.router.add_post("/api/premium/order", api_post_premium_order)
+    app.router.add_get("/api/guilds/{guild_id}/overview", api_get_overview)
+    app.router.add_get("/api/guilds/{guild_id}/autoresponse", api_get_autoresponse)
+    app.router.add_patch("/api/guilds/{guild_id}/autoresponse", api_patch_autoresponse)
+    app.router.add_post("/api/guilds/{guild_id}/autoresponse/entries", api_post_autoresponse_entry)
+    app.router.add_delete("/api/guilds/{guild_id}/autoresponse/entries", api_delete_autoresponse_entry)
+    app.router.add_get("/api/guilds/{guild_id}/automod", api_get_automod)
+    app.router.add_post("/api/guilds/{guild_id}/automod", api_post_automod)
+    app.router.add_patch("/api/guilds/{guild_id}/automod/{rule_id}", api_patch_automod)
+    app.router.add_delete("/api/guilds/{guild_id}/automod/{rule_id}", api_delete_automod)
+    app.router.add_get("/api/guilds/{guild_id}/welcome", api_get_welcome)
+    app.router.add_patch("/api/guilds/{guild_id}/welcome", api_patch_welcome)
+    app.router.add_post("/api/guilds/{guild_id}/welcome/test", api_post_welcome_test)
     app.router.add_get("/api/guilds/{guild_id}/leveling", api_get_leveling)
     app.router.add_patch("/api/guilds/{guild_id}/leveling", api_patch_leveling)
     app.router.add_post("/api/guilds/{guild_id}/leveling/noxp", api_add_leveling_noxp)
@@ -1174,6 +1525,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   ::-webkit-scrollbar-track{ background:var(--void); }
   ::-webkit-scrollbar-thumb{ background:var(--surface-3); border-radius:8px; border:2px solid var(--void); }
   a{ color:inherit; text-decoration:none; }
+  [hidden]{ display:none !important; }
   a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible{ outline:2px solid var(--crimson); outline-offset:2px; border-radius:6px; }
   h1,h2,.display{ font-family:var(--font-head); font-weight:600; letter-spacing:-0.015em; }
   .mono{ font-family:'JetBrains Mono',monospace; }
@@ -1512,6 +1864,77 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .co-next{ text-align:left; margin:18px auto 0; max-width:380px; padding-left:18px; color:var(--muted); font-size:14px; line-height:1.6; }
   .co-next li + li{ margin-top:6px; }
   .co-done-actions{ display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-top:22px; }
+  /* ---------- Overview ---------- */
+  .ov-stats{ display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:16px; }
+  .ov-stat{ background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:16px 18px; }
+  .ov-stat-label{ font-size:13px; color:var(--muted); margin-bottom:4px; }
+  .ov-stat-value{ font-family:var(--font-head); font-size:26px; font-weight:600; line-height:1.15; }
+  .ov-of{ font-size:16px; font-weight:500; color:var(--muted-2); }
+  .ov-systems{ display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:10px; }
+  .ov-system{ text-align:left; background:var(--surface-2); border:1px solid var(--line); border-radius:10px; padding:14px 16px; cursor:pointer; color:var(--ink); font-family:var(--font-ui); transition:border-color .15s ease, background .15s ease; }
+  .ov-system:hover{ border-color:var(--line-3); background:var(--surface-3); }
+  .ov-system-top{ display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:4px; }
+  .ov-system-name{ font-weight:600; font-size:14.5px; }
+  .ov-system-desc{ font-size:13px; color:var(--muted); line-height:1.45; }
+  @media (max-width:760px){ .ov-stats{ grid-template-columns:repeat(2,1fr); } .ov-stat-value{ font-size:22px; } }
+  @media (max-width:380px){ .ov-systems{ grid-template-columns:1fr; } }
+
+  /* ---------- Lists, inline forms (Auto-Response, AutoMod, Welcome) ---------- */
+  .toggle-row{ display:flex; align-items:center; justify-content:space-between; gap:16px; padding:2px 0 18px; }
+  .toggle-row-title{ font-size:14.5px; font-weight:600; }
+  .list-head{ display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin:10px 0 12px; padding-top:20px; border-top:1px solid var(--line); }
+  .list-head h3, .inline-form h3{ font-size:16px; }
+  #amNotice:empty + .list-head{ border-top:none; padding-top:0; margin-top:0; }
+  .row-list{ border:1px solid var(--line); border-radius:10px; overflow:hidden; margin-bottom:26px; }
+  .row-item{ display:flex; align-items:center; gap:14px; padding:13px 14px; background:var(--surface-2); border-bottom:1px solid var(--line); }
+  .row-item:last-child{ border-bottom:none; }
+  .row-main{ flex:1; min-width:0; }
+  .row-title{ display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-weight:600; font-size:14.5px; overflow-wrap:anywhere; }
+  .row-meta{ display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+  .row-sub{ margin-top:4px; font-size:13.5px; color:var(--muted); overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+  .row-actions{ display:flex; align-items:center; gap:10px; flex-shrink:0; }
+  .row-empty{ padding:22px 16px; text-align:center; font-size:14px; color:var(--muted-2); background:var(--surface-2); }
+  .tag-chip{ display:inline-block; font-size:12px; font-weight:600; padding:2px 8px; border-radius:6px; background:var(--surface-3); color:var(--ink-2); white-space:nowrap; }
+  .tag-chip-accent{ background:var(--accent-soft); color:var(--crimson-bright); }
+  .btn-danger{ background:var(--accent); border-color:var(--accent); color:#fff; }
+  .btn-danger:hover:not(:disabled){ background:var(--crimson); border-color:var(--crimson); }
+  .inline-form{ padding-top:22px; border-top:1px solid var(--line); }
+  .inline-form h3{ margin-bottom:16px; }
+  .field label.check-row{ display:flex; align-items:center; gap:10px; font-weight:500; color:var(--ink-2); margin-bottom:0; cursor:pointer; }
+  .check-row input{ width:18px; height:18px; accent-color:var(--accent); }
+  .note-warn{ margin-bottom:18px; padding:12px 14px; font-size:13.5px; line-height:1.5; color:var(--muted); background:rgba(232,171,79,0.08); border:1px solid rgba(232,171,79,0.28); border-radius:10px; }
+  .note-warn b{ color:var(--gold); }
+  @media (max-width:620px){
+    .row-item{ flex-wrap:wrap; }
+    .row-actions{ width:100%; justify-content:space-between; }
+    .toggle-row{ align-items:flex-start; }
+    .list-head{ flex-direction:column; align-items:flex-start; gap:2px; }
+  }
+
+  /* ---------- Welcome & Goodbye ---------- */
+  .wc-layout{ display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:28px; align-items:start; }
+  .wc-pane[hidden], .wcEmbedOpts[hidden], .wc-embed[hidden], .wc-text[hidden]{ display:none; }
+  .wc-preview-wrap{ position:sticky; top:calc(var(--bar) + 20px); }
+  .wc-preview-label{ font-size:13px; font-weight:600; color:var(--muted-2); margin-bottom:8px; }
+  .wc-preview{ background:#313338; border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .wc-msg{ display:flex; gap:12px; }
+  .wc-avatar{ width:38px; height:38px; border-radius:50%; background:var(--accent); flex-shrink:0; }
+  .wc-msg-body{ min-width:0; flex:1; }
+  .wc-msg-head{ display:flex; align-items:center; gap:6px; font-size:14.5px; margin-bottom:3px; }
+  .wc-app{ font-size:10px; font-weight:700; background:#5865f2; color:#fff; padding:1px 5px; border-radius:4px; }
+  .wc-text{ font-size:14.5px; color:#dbdee1; line-height:1.45; overflow-wrap:anywhere; white-space:pre-wrap; }
+  .wc-embed{ display:flex; gap:12px; margin-top:4px; padding:10px 12px; background:#2b2d31; border-left:4px solid var(--accent); border-radius:4px; }
+  .wc-embed-main{ min-width:0; flex:1; }
+  .wc-embed-title{ font-weight:700; font-size:14.5px; margin-bottom:4px; overflow-wrap:anywhere; }
+  .wc-embed-desc{ font-size:13.5px; color:#dbdee1; line-height:1.45; overflow-wrap:anywhere; white-space:pre-wrap; }
+  .wc-embed-thumb{ width:56px; height:56px; border-radius:6px; background:#4e5058; flex-shrink:0; }
+  .color-line{ display:flex; align-items:center; gap:10px; height:42px; }
+  .color-line input[type=color]{ width:42px; height:42px; padding:0; border:1px solid var(--line-2); border-radius:8px; background:var(--void); cursor:pointer; }
+  .color-line .mono{ font-size:13.5px; color:var(--muted); }
+  @media (max-width:900px){
+    .wc-layout{ grid-template-columns:1fr; gap:20px; }
+    .wc-preview-wrap{ position:static; order:-1; }
+  }
 </style>
 </head>
 <body>
@@ -2028,7 +2451,7 @@ function setBadge(card, enabled) {
 
 async function renderGuildEditor(guildId, me) {
   app.innerHTML = '<div class="loading">Loading server settings…</div>';
-  const [lvlRes, chRes, rolesRes, catRes, anRes, asRes, tixRes, compRes, emojiRes, vfRes] = await Promise.all([
+  const [lvlRes, chRes, rolesRes, catRes, anRes, asRes, tixRes, compRes, emojiRes, vfRes, ovRes, arRes, amRes, wcRes] = await Promise.all([
     api(`/api/guilds/${guildId}/leveling`),
     api(`/api/guilds/${guildId}/channels`),
     api(`/api/guilds/${guildId}/roles`),
@@ -2039,6 +2462,10 @@ async function renderGuildEditor(guildId, me) {
     api(`/api/guilds/${guildId}/components`),
     api(`/api/guilds/${guildId}/emojis`),
     api(`/api/guilds/${guildId}/verification`),
+    api(`/api/guilds/${guildId}/overview`),
+    api(`/api/guilds/${guildId}/autoresponse`),
+    api(`/api/guilds/${guildId}/automod`),
+    api(`/api/guilds/${guildId}/welcome`),
   ]);
   if (lvlRes.status === 403 || lvlRes.status === 404) {
     app.innerHTML = `<div class="loading">You don't have access to manage this server.</div>`;
@@ -2054,6 +2481,7 @@ async function renderGuildEditor(guildId, me) {
   const comps = await compRes.json();
   const guildEmojis = emojiRes.ok ? await emojiRes.json() : [];
   const vfData = vfRes.ok ? await vfRes.json() : null;
+  const ovData = ovRes.ok ? await ovRes.json() : null;
   const guildMeta = (me && me.guilds || []).find(g => g.id === guildId);
 
   app.innerHTML = '';
@@ -3372,13 +3800,367 @@ async function renderGuildEditor(guildId, me) {
 
   }
 
+  // ======================= Overview / Welcome / Auto-Response / AutoMod =======================
+  const ICON = {
+    overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>',
+    welcome: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.5-3 2.7-4.6 5.5-4.6s5 1.6 5.5 4.6"/><path d="M18 8v6M15 11h6"/></svg>',
+    autoresponse: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 5h16v11H9.5L5 20v-4H4z"/><path d="M8 9.5h8M8 12.5h5"/></svg>',
+    automod: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3l8 3v6c0 4.5-3.2 7.7-8 9-4.8-1.3-8-4.5-8-9V6z"/><path d="M8.5 12h7"/></svg>',
+  };
+  const accent = (svg) => svg.replace('currentColor', '#a80f2c');
+  const flash = (node, text, ok) => { node.textContent = text; node.className = 'save-status' + (ok === true ? ' ok' : (ok === false ? ' err' : '')); };
+  const sendJson = async (path, method, body) => {
+    const res = await api(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+    let data = {}; try { data = await res.json(); } catch (e) {}
+    return { ok: res.ok, data };
+  };
+  const chanOptions = (selected, none) => `<option value="">${none}</option>` + channels.map(c => `<option value="${c.id}" ${String(selected) === String(c.id) ? 'selected' : ''}>#${escHtml(c.name)}</option>`).join('');
+  const setDot = (key, on) => { const d = sidebarNav.querySelector(`[data-target="${key}"] .sidebar-dot`); if (d) d.className = 'sidebar-dot ' + (on ? 'on' : 'off'); };
+  // Two-step delete: first tap arms the button, second tap confirms (no browser dialogs).
+  function armedClick(btn, onConfirm) {
+    const label = btn.textContent;
+    btn.onclick = () => {
+      if (btn.dataset.armed) { delete btn.dataset.armed; btn.textContent = label; btn.classList.remove('btn-danger'); onConfirm(); return; }
+      btn.dataset.armed = '1'; btn.textContent = 'Confirm'; btn.classList.add('btn-danger');
+      setTimeout(() => { if (btn.isConnected && btn.dataset.armed) { delete btn.dataset.armed; btn.textContent = label; btn.classList.remove('btn-danger'); } }, 3000);
+    };
+  }
+
+  // ---------------- Auto-Response ----------------
+  let arData = arRes && arRes.ok ? await arRes.json() : null;
+  let arCard = null;
+  if (arData) {
+    const MATCH_LABEL = { contains: 'contains', exact: 'exact', startswith: 'starts with' };
+    arCard = makePanelPage('autoresponse', accent(ICON.autoresponse), 'Auto-Response', 'Reply automatically when someone sends a certain word or phrase.', arData.enabled, `
+      <div class="toggle-row">
+        <div><div class="toggle-row-title">Auto-responses</div><div class="soon-note" style="margin:2px 0 0;">Turn the whole system on or off. Your responses are kept.</div></div>
+        <label class="toggle"><input type="checkbox" id="arEnabled" ${arData.enabled ? 'checked' : ''}><span class="toggle-slider"></span></label>
+      </div>
+      <div class="list-head"><h3>Responses</h3><span class="soon-note" id="arCount"></span></div>
+      <div class="row-list" id="arList"></div>
+      <div class="inline-form" id="arForm">
+        <h3 id="arFormTitle">Add a response</h3>
+        <div class="field-row">
+          <div class="field"><label for="arMatch">When a message</label>
+            <select id="arMatch"><option value="contains">contains</option><option value="exact">is exactly</option><option value="startswith">starts with</option></select></div>
+          <div class="field"><label for="arTrigger">Trigger</label><input type="text" id="arTrigger" maxlength="100" placeholder="e.g. how to buy"></div>
+        </div>
+        <div class="field"><label for="arResponse">The bot replies with</label>
+          <textarea id="arResponse" rows="3" maxlength="1500" placeholder="Write the reply here"></textarea>
+          <div class="soon-note"><span id="arCounter">0</span> / 1500</div></div>
+        <div class="field"><label class="check-row"><input type="checkbox" id="arCase"> Match capital letters exactly</label></div>
+        <div class="save-row" style="margin-top:6px;">
+          <button class="btn btn-primary" id="arSave">Add response</button>
+          <button class="btn btn-ghost" id="arCancel" hidden>Cancel</button>
+          <span class="save-status" id="arStatus"></span>
+        </div>
+      </div>`);
+    const $ = (sel) => arCard.querySelector(sel);
+    let editingKey = null;
+    const resetForm = () => {
+      editingKey = null; $('#arTrigger').value = ''; $('#arResponse').value = ''; $('#arMatch').value = 'contains'; $('#arCase').checked = false;
+      $('#arFormTitle').textContent = 'Add a response'; $('#arSave').textContent = 'Add response'; $('#arCancel').hidden = true; $('#arCounter').textContent = '0';
+    };
+    function renderArList() {
+      const list = $('#arList'); list.innerHTML = '';
+      $('#arCount').textContent = `${arData.entries.length} of ${arData.limit}`;
+      if (!arData.entries.length) { list.appendChild(el(`<div class="row-empty">No responses yet. Add your first one below.</div>`)); return; }
+      arData.entries.forEach(en => {
+        const row = el(`
+          <div class="row-item">
+            <div class="row-main">
+              <div class="row-title"><span class="tag-chip">${MATCH_LABEL[en.match] || en.match}</span><span class="mono">${escHtml(en.trigger)}</span></div>
+              <div class="row-sub">${escHtml(en.response)}</div>
+            </div>
+            <div class="row-actions"><button class="btn btn-ghost btn-sm" type="button">Edit</button><button class="btn btn-ghost btn-sm" type="button">Delete</button></div>
+          </div>`);
+        const [editBtn, delBtn] = row.querySelectorAll('button');
+        editBtn.onclick = () => {
+          editingKey = en.key; $('#arTrigger').value = en.trigger; $('#arResponse').value = en.response; $('#arMatch').value = en.match; $('#arCase').checked = !!en.case_sensitive;
+          $('#arFormTitle').textContent = 'Edit response'; $('#arSave').textContent = 'Save changes'; $('#arCancel').hidden = false; $('#arCounter').textContent = en.response.length;
+          $('#arForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        };
+        armedClick(delBtn, async () => {
+          const r = await sendJson(`/api/guilds/${guildId}/autoresponse/entries?key=${encodeURIComponent(en.key)}`, 'DELETE');
+          if (r.ok) { arData = r.data; if (editingKey === en.key) resetForm(); renderArList(); }
+          else flash($('#arStatus'), r.data.error || 'Could not delete — try again.', false);
+        });
+        list.appendChild(row);
+      });
+    }
+    renderArList();
+    $('#arResponse').oninput = () => { $('#arCounter').textContent = $('#arResponse').value.length; };
+    $('#arCancel').onclick = resetForm;
+    $('#arEnabled').onchange = async (e) => {
+      const r = await sendJson(`/api/guilds/${guildId}/autoresponse`, 'PATCH', { enabled: e.target.checked });
+      if (r.ok) { arData.enabled = r.data.enabled; setBadge(arCard, r.data.enabled); setDot('autoresponse', r.data.enabled); }
+      else { e.target.checked = arData.enabled; flash($('#arStatus'), r.data.error || 'Could not save — try again.', false); }
+    };
+    $('#arSave').onclick = async () => {
+      const status = $('#arStatus'); flash(status, 'Saving…');
+      const trigger = $('#arTrigger').value.trim();
+      const r = await sendJson(`/api/guilds/${guildId}/autoresponse/entries`, 'POST', { trigger, response: $('#arResponse').value, match: $('#arMatch').value, case_sensitive: $('#arCase').checked });
+      if (!r.ok) { flash(status, r.data.error || 'Could not save — try again.', false); return; }
+      let data = r.data;
+      if (editingKey && editingKey !== trigger.toLowerCase()) {
+        const d = await sendJson(`/api/guilds/${guildId}/autoresponse/entries?key=${encodeURIComponent(editingKey)}`, 'DELETE');
+        if (d.ok) data = d.data;
+      }
+      arData = data; resetForm(); renderArList(); flash(status, 'Saved.', true);
+    };
+  }
+
+  // ---------------- AutoMod (Discord native rules) ----------------
+  let amData = amRes && amRes.ok ? await amRes.json() : null;
+  let amCard = null;
+  const amOn = () => !!(amData && amData.rules.some(r => r.mine && r.enabled));
+  if (amData) {
+    amCard = makePanelPage('automod', accent(ICON.automod), 'AutoMod', 'Block unwanted messages with Discord’s built-in AutoMod. It keeps working even when the bot is offline.', amOn(), `
+      <div id="amNotice"></div>
+      <div class="list-head"><h3>Rules</h3></div>
+      <div class="row-list" id="amList"></div>
+      <div class="inline-form" id="amForm">
+        <h3>Create a rule</h3>
+        <div class="field"><label for="amKind">Rule type</label>
+          <select id="amKind">
+            <option value="profanity">Profanity &amp; slurs filter</option>
+            <option value="keywords">Blocked words</option>
+            <option value="mention_spam">Mention spam</option>
+          </select>
+          <div class="soon-note" id="amKindNote"></div></div>
+        <div class="field" id="amKeywordsBox" hidden><label for="amKeywords">Words to block</label>
+          <textarea id="amKeywords" rows="4" placeholder="One per line or separated by commas. Use * as a wildcard, e.g. scam*"></textarea></div>
+        <div class="field" id="amLimitBox" hidden><label for="amLimit">Max mentions per message</label>
+          <input type="number" id="amLimit" min="1" max="50" value="5"></div>
+        <div class="field-row">
+          <div class="field"><label for="amAlert">Alert channel (optional)</label><select id="amAlert">${chanOptions('', '— No alert —')}</select></div>
+          <div class="field"><label for="amBlockMsg">Message shown to the sender (optional)</label><input type="text" id="amBlockMsg" maxlength="150" placeholder="Your message was blocked."></div>
+        </div>
+        <div class="field"><label for="amName">Rule name (optional)</label><input type="text" id="amName" maxlength="100" placeholder="Auto-named if empty"></div>
+        <div class="save-row" style="margin-top:6px;">
+          <button class="btn btn-primary" id="amCreate">Create rule</button>
+          <span class="save-status" id="amStatus"></span>
+        </div>
+      </div>`);
+    const $ = (sel) => amCard.querySelector(sel);
+    const KIND_NOTE = {
+      profanity: 'Blocks profanity, sexual content and slurs using Discord’s maintained word lists. One rule of this type per server.',
+      keywords: 'Block your own words or phrases. Discord allows up to 6 custom word rules per server.',
+      mention_spam: 'Blocks messages that mention too many people or roles at once. One rule of this type per server.',
+    };
+    const syncKind = () => {
+      const k = $('#amKind').value;
+      $('#amKindNote').textContent = KIND_NOTE[k];
+      $('#amKeywordsBox').hidden = k !== 'keywords'; $('#amLimitBox').hidden = k !== 'mention_spam';
+    };
+    $('#amKind').onchange = syncKind; syncKind();
+    function renderAm() {
+      $('#amNotice').innerHTML = amData.can_manage ? '' : `<div class="note-warn">The bot needs the <b>Manage Server</b> permission to show and create AutoMod rules. Give it that permission, then reload this page.</div>`;
+      $('#amCreate').disabled = !amData.can_manage;
+      const list = $('#amList'); list.innerHTML = '';
+      if (!amData.rules.length) { list.appendChild(el(`<div class="row-empty">${amData.can_manage ? 'No AutoMod rules in this server yet. Create one below.' : 'Rules can’t be loaded right now.'}</div>`)); return; }
+      amData.rules.forEach(r => {
+        const row = el(`
+          <div class="row-item">
+            <div class="row-main">
+              <div class="row-title">${escHtml(r.name)}</div>
+              <div class="row-meta"><span class="tag-chip">${escHtml(r.kind_label)}</span><span class="tag-chip ${r.mine ? 'tag-chip-accent' : ''}">${r.mine ? 'Created by the bot' : 'Managed in Server Settings'}</span></div>
+              <div class="row-sub">${escHtml(r.summary)}</div>
+            </div>
+            ${r.mine ? `<div class="row-actions"><label class="toggle" title="Enable or disable"><input type="checkbox" ${r.enabled ? 'checked' : ''}><span class="toggle-slider"></span></label><button class="btn btn-ghost btn-sm" type="button">Delete</button></div>`
+                     : `<div class="row-actions"><span class="status-badge ${r.enabled ? 'on' : 'off'}">${r.enabled ? 'On' : 'Off'}</span></div>`}
+          </div>`);
+        if (r.mine) {
+          const box = row.querySelector('input[type=checkbox]');
+          box.onchange = async () => {
+            const res = await sendJson(`/api/guilds/${guildId}/automod/${r.id}`, 'PATCH', { enabled: box.checked });
+            if (res.ok) { amData = res.data; renderAm(); setBadge(amCard, amOn()); setDot('automod', amOn()); }
+            else { box.checked = r.enabled; flash($('#amStatus'), res.data.error || 'Could not change the rule.', false); }
+          };
+          armedClick(row.querySelector('button'), async () => {
+            const res = await sendJson(`/api/guilds/${guildId}/automod/${r.id}`, 'DELETE');
+            if (res.ok) { amData = res.data; renderAm(); setBadge(amCard, amOn()); setDot('automod', amOn()); }
+            else flash($('#amStatus'), res.data.error || 'Could not delete the rule.', false);
+          });
+        }
+        list.appendChild(row);
+      });
+    }
+    renderAm();
+    $('#amCreate').onclick = async () => {
+      const status = $('#amStatus'); flash(status, 'Creating…');
+      const kind = $('#amKind').value;
+      const body = { kind, name: $('#amName').value, alert_channel_id: $('#amAlert').value || null, block_message: $('#amBlockMsg').value };
+      if (kind === 'keywords') body.keywords = $('#amKeywords').value;
+      if (kind === 'mention_spam') body.mention_limit = $('#amLimit').value;
+      const res = await sendJson(`/api/guilds/${guildId}/automod`, 'POST', body);
+      if (res.ok) {
+        amData = res.data; renderAm(); setBadge(amCard, amOn()); setDot('automod', amOn());
+        $('#amKeywords').value = ''; $('#amName').value = ''; $('#amBlockMsg').value = ''; flash(status, 'Rule created.', true);
+      } else flash(status, res.data.error || 'Could not create the rule.', false);
+    };
+  }
+
+  // ---------------- Welcome & Goodbye ----------------
+  let wcData = wcRes && wcRes.ok ? await wcRes.json() : null;
+  let wcCard = null;
+  const wcOn = () => !!(wcData && (wcData.welcome.enabled || wcData.goodbye.enabled));
+  if (wcData) {
+    wcCard = makePanelPage('welcome', accent(ICON.welcome), 'Welcome & Goodbye', 'Greet new members and say goodbye when they leave.', wcOn(), `
+      <div class="tix-tabs" id="wcTabs">
+        <button class="tix-tab active" data-sec="welcome" type="button"><span class="tix-dot ${wcData.welcome.enabled ? 'on' : 'off'}"></span>Welcome</button>
+        <button class="tix-tab" data-sec="goodbye" type="button"><span class="tix-dot ${wcData.goodbye.enabled ? 'on' : 'off'}"></span>Goodbye</button>
+      </div>
+      <div id="wcPanes"></div>`);
+    const mdLite = (text) => escHtml(text).split('**').map((part, i) => i % 2 ? `<b>${part}</b>` : part).join('');
+    const sample = (t) => t.split('{mention}').join('@' + me.username).split('{user}').join(me.username).split('{server}').join(guildMeta ? guildMeta.name : 'Your Server').split('{count}').join(((ovData && ovData.member_count) || 1234).toLocaleString('en-US'));
+    function buildSection(sec) {
+      const d = wcData[sec];
+      const pane = el(`
+        <div class="wc-pane" data-sec="${sec}" ${sec === 'welcome' ? '' : 'hidden'}>
+          <div class="wc-layout">
+            <div class="wc-form">
+              <div class="toggle-row">
+                <div><div class="toggle-row-title">${sec === 'welcome' ? 'Welcome message' : 'Goodbye message'}</div><div class="soon-note" style="margin:2px 0 0;">${sec === 'welcome' ? 'Sent when someone joins.' : 'Sent when someone leaves.'}</div></div>
+                <label class="toggle"><input type="checkbox" class="wcEnabled" ${d.enabled ? 'checked' : ''}><span class="toggle-slider"></span></label>
+              </div>
+              <div class="field"><label>Channel</label><select class="wcChannel">${chanOptions(d.channel_id, '— Choose a channel —')}</select></div>
+              <div class="field"><label>Message</label>
+                <textarea class="wcMessage" rows="4" maxlength="1500">${escHtml(d.message)}</textarea>
+                <div class="soon-note">Placeholders: <span class="mono">{mention}</span> <span class="mono">{user}</span> <span class="mono">{server}</span> <span class="mono">{count}</span></div></div>
+              <div class="toggle-row">
+                <div><div class="toggle-row-title">Send as embed</div><div class="soon-note" style="margin:2px 0 0;">A card with the member’s avatar and a colored edge.</div></div>
+                <label class="toggle"><input type="checkbox" class="wcEmbed" ${d.embed ? 'checked' : ''}><span class="toggle-slider"></span></label>
+              </div>
+              <div class="field-row wcEmbedOpts">
+                <div class="field"><label>Embed title</label><input type="text" class="wcTitle" maxlength="100" value="${escHtml(d.title)}"></div>
+                <div class="field"><label>Accent color</label><div class="color-line"><input type="color" class="wcColor" value="${escHtml(d.color)}"><span class="mono wcColorHex">${escHtml(d.color)}</span></div></div>
+              </div>
+              <div class="save-row">
+                <button class="btn btn-primary wcSave" type="button">Save changes</button>
+                <button class="btn btn-ghost wcTest" type="button">Send preview</button>
+                <span class="save-status wcStatus"></span>
+              </div>
+            </div>
+            <aside class="wc-preview-wrap">
+              <div class="wc-preview-label">Live preview</div>
+              <div class="wc-preview"><div class="wc-msg">
+                <div class="wc-avatar"></div>
+                <div class="wc-msg-body">
+                  <div class="wc-msg-head"><b>VALLENT EXS</b><span class="wc-app">APP</span></div>
+                  <div class="wc-text"></div>
+                  <div class="wc-embed" hidden><div class="wc-embed-main"><div class="wc-embed-title"></div><div class="wc-embed-desc"></div></div><div class="wc-embed-thumb"></div></div>
+                </div>
+              </div></div>
+            </aside>
+          </div>
+        </div>`);
+      const q = (s) => pane.querySelector(s);
+      const paint = () => {
+        const useEmbed = q('.wcEmbed').checked, msg = sample(q('.wcMessage').value);
+        q('.wcEmbedOpts').hidden = !useEmbed; q('.wcColorHex').textContent = q('.wcColor').value;
+        q('.wc-text').hidden = useEmbed; q('.wc-text').innerHTML = mdLite(msg);
+        q('.wc-embed').hidden = !useEmbed; q('.wc-embed').style.borderLeftColor = q('.wcColor').value;
+        q('.wc-embed-title').textContent = sample(q('.wcTitle').value); q('.wc-embed-title').hidden = !q('.wcTitle').value.trim();
+        q('.wc-embed-desc').innerHTML = mdLite(msg);
+      };
+      ['input', 'change'].forEach(ev => pane.addEventListener(ev, paint)); paint();
+      q('.wcSave').onclick = async () => {
+        const st = q('.wcStatus'); flash(st, 'Saving…');
+        const r = await sendJson(`/api/guilds/${guildId}/welcome`, 'PATCH', { section: sec, enabled: q('.wcEnabled').checked, channel_id: q('.wcChannel').value || null, message: q('.wcMessage').value, embed: q('.wcEmbed').checked, title: q('.wcTitle').value, color: q('.wcColor').value });
+        if (r.ok) {
+          wcData = r.data; flash(st, 'Saved.', true); setBadge(wcCard, wcOn()); setDot('welcome', wcOn());
+          const dot = wcCard.querySelector(`.tix-tab[data-sec="${sec}"] .tix-dot`); if (dot) dot.className = 'tix-dot ' + (wcData[sec].enabled ? 'on' : 'off');
+        } else { q('.wcEnabled').checked = d.enabled; flash(st, r.data.error || 'Could not save — try again.', false); }
+      };
+      q('.wcTest').onclick = async () => {
+        const st = q('.wcStatus'); flash(st, 'Sending preview…');
+        const r = await sendJson(`/api/guilds/${guildId}/welcome/test`, 'POST', { section: sec });
+        flash(st, r.ok ? 'Preview sent to the channel.' : (r.data.error || 'Could not send the preview.'), r.ok);
+      };
+      return pane;
+    }
+    const panes = wcCard.querySelector('#wcPanes');
+    ['welcome', 'goodbye'].forEach(sec => panes.appendChild(buildSection(sec)));
+    wcCard.querySelectorAll('.tix-tab').forEach(tab => { tab.onclick = () => {
+      wcCard.querySelectorAll('.tix-tab').forEach(t => t.classList.toggle('active', t === tab));
+      panes.querySelectorAll('.wc-pane').forEach(p => { p.hidden = p.getAttribute('data-sec') !== tab.getAttribute('data-sec'); });
+    }; });
+  }
+
+  // ---------------- Overview ----------------
+  {
+    const systems = [
+      { key: 'leveling', name: 'Level & XP', desc: 'XP, levels and role rewards', on: lvl.enabled },
+      { key: 'antinuke', name: 'Anti-Nuke', desc: 'Stops mass deletes and bans', on: an.enabled },
+      { key: 'antispam', name: 'Antispam', desc: 'Honeypot channel for spam bots', on: as_.enabled },
+      { key: 'tickets', name: 'Ticket System', desc: tix.panels.length ? `${tix.panels.length} panel${tix.panels.length > 1 ? 's' : ''} set up` : 'Support panels and ticket channels', on: tix.panels.length > 0 },
+      { key: 'components', name: 'Message Components', desc: 'Messages with link and reply buttons', on: comps.components.length > 0 },
+      vfData ? { key: 'verification', name: 'Verification', desc: 'Captcha check for new members', on: vfData.enabled } : null,
+      wcData ? { key: 'welcome', name: 'Welcome & Goodbye', desc: 'Greet and farewell messages', on: wcOn() } : null,
+      arData ? { key: 'autoresponse', name: 'Auto-Response', desc: arData.entries.length ? `${arData.entries.length} response${arData.entries.length > 1 ? 's' : ''}` : 'Keyword replies', on: arData.enabled && arData.entries.length > 0 } : null,
+      amData ? { key: 'automod', name: 'AutoMod', desc: "Discord's built-in word and mention filters", on: amOn() } : null,
+    ].filter(Boolean);
+
+    const checks = [];
+    const add = (level, title, detail) => checks.push({ level, title, detail });
+    if (ovData) {
+      ovData.permissions.filter(p => !p.ok).forEach(p => add('warn', `The bot is missing ${p.label}`, `Needed for ${p.why}.`));
+      if (ovData.roles_above_bot > 0) add('info', `${ovData.roles_above_bot} role${ovData.roles_above_bot > 1 ? 's are' : ' is'} above the bot`, `The bot can’t assign or remove roles higher than “${ovData.bot_top_role}”. Move its role up in Server Settings → Roles if a feature needs that.`);
+    }
+    if (as_.enabled && !as_.trap_channel) add('warn', 'Antispam is on but has no honeypot channel', 'Nothing will trigger until you pick one.');
+    const unposted = tix.panels.filter(p => !p.is_live).length;
+    if (unposted) add('warn', `${unposted} ticket panel${unposted > 1 ? 's are' : ' is'} saved but not posted`, 'Members can’t open tickets until the panel is posted in a channel.');
+    if (!an.enabled) add('info', 'Anti-Nuke is off', 'Turn it on to react to mass channel deletes, bans and risky permission grants.');
+    if (amData && !amData.can_manage) add('info', 'AutoMod rules can’t be managed yet', 'Give the bot the Manage Server permission to create and view AutoMod rules.');
+    if (!checks.length) add('ok', 'Everything looks good', 'No problems found with the bot’s permissions or your enabled systems.');
+    const iconFor = { ok: '✓', warn: '!', info: 'i' };
+    const sortedChecks = checks.slice().sort((a, b) => ({ warn: 0, info: 1, ok: 2 }[a.level] - { warn: 0, info: 1, ok: 2 }[b.level]));
+    const activeCount = systems.filter(s => s.on).length;
+
+    const pane = el(`
+      <div class="content-panel" data-panel="overview">
+        <div class="panel-page-head">
+          <div class="panel-page-icon">${accent(ICON.overview)}</div>
+          <div><h1>Overview</h1><p>${escHtml(guildMeta ? guildMeta.name : 'Your server')} at a glance.</p></div>
+        </div>
+        ${ovData ? `<div class="ov-stats">
+          <div class="ov-stat"><div class="ov-stat-label">Members</div><div class="ov-stat-value">${ovData.member_count.toLocaleString('en-US')}</div></div>
+          <div class="ov-stat"><div class="ov-stat-label">Channels</div><div class="ov-stat-value">${ovData.channel_count.toLocaleString('en-US')}</div></div>
+          <div class="ov-stat"><div class="ov-stat-label">Roles</div><div class="ov-stat-value">${ovData.role_count.toLocaleString('en-US')}</div></div>
+          <div class="ov-stat"><div class="ov-stat-label">Systems on</div><div class="ov-stat-value">${activeCount}<span class="ov-of"> / ${systems.length}</span></div></div>
+        </div>` : ''}
+        <div class="panel">
+          <div class="panel-head"><h2>Setup health</h2></div>
+          <div class="vf-checks" style="margin-bottom:0;">
+            ${sortedChecks.map(c => `<div class="vf-check ${c.level}"><div class="vf-check-icon">${iconFor[c.level]}</div><div><div class="vf-check-title">${escHtml(c.title)}</div><div class="vf-check-detail">${escHtml(c.detail)}</div></div></div>`).join('')}
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Systems</h2></div>
+          <div class="ov-systems" id="ovSystems"></div>
+        </div>
+      </div>`);
+    const grid = pane.querySelector('#ovSystems');
+    systems.forEach(s => {
+      const card = el(`<button type="button" class="ov-system"><div class="ov-system-top"><span class="ov-system-name">${escHtml(s.name)}</span><span class="status-badge ${s.on ? 'on' : 'off'}">${s.on ? 'On' : 'Off'}</span></div><div class="ov-system-desc">${escHtml(s.desc)}</div></button>`);
+      card.onclick = () => showSystem(s.key);
+      grid.appendChild(card);
+    });
+    content.appendChild(pane);
+  }
+
   // ---------------- Sidebar registration + default view ----------------
+  addSidebarItem('overview', ICON.overview, 'Overview', '');
   addSidebarItem('leveling', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 20V10M12 20V4M20 20v-7"/></svg>', 'Level & XP', lvl.enabled ? 'on' : 'off');
   addSidebarItem('antinuke', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>', 'Anti-Nuke', an.enabled ? 'on' : 'off');
   addSidebarItem('antispam', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6l8-4z"/><path d="M9 12l2 2 4-4"/></svg>', 'Antispam', as_.enabled ? 'on' : 'off');
   addSidebarItem('tickets', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 10h16"/></svg>', 'Ticket System', tix.panels.length ? 'on' : 'off');
   addSidebarItem('components', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6M9 13h6M9 17h3"/></svg>', 'Message Components', comps.components.length ? 'on' : 'off');
   if (vfData) addSidebarItem('verification', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 12l2 2 4-4M7.5 3.5L12 2l4.5 1.5L18 8l-1 8-5 4-5-4-1-8z"/></svg>', 'Verification', vfData.enabled ? 'on' : 'off');
+  if (wcData) addSidebarItem('welcome', ICON.welcome, 'Welcome & Goodbye', wcOn() ? 'on' : 'off');
+  if (arData) addSidebarItem('autoresponse', ICON.autoresponse, 'Auto-Response', (arData.enabled && arData.entries.length) ? 'on' : 'off');
+  if (amData) addSidebarItem('automod', ICON.automod, 'AutoMod', amOn() ? 'on' : 'off');
   sidebarNav.appendChild(el(`<div class="sidebar-divider"></div>`));
   addSidebarComingSoon('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6l8-4z"/></svg>', 'Moderation');
   if (!vfData) {
@@ -3479,7 +4261,7 @@ async function renderGuildEditor(guildId, me) {
   // land back on the same system instead of jumping to the first one.
   const hashKey = (window.location.hash || '').replace('#', '');
   const hashItem = sysItems().find(b => b.getAttribute('data-target') === hashKey);
-  showSystem(hashItem ? hashKey : 'leveling', { initial: true });
+  showSystem(hashItem ? hashKey : 'overview', { initial: true });
 }
 
 async function boot() {
