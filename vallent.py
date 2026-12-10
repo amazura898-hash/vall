@@ -1958,10 +1958,20 @@ async def start_vote_webhook_server():
                     "plan_label": plan_label,
                     "price": price,
                     "has_proof": bool(proof),
+                    "proof_file": None,
                     "status": "pending",
                     "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 }
+                if proof:
+                    try:
+                        os.makedirs(PROOF_DIR, exist_ok=True)
+                        with open(os.path.join(PROOF_DIR, f"{order_id}.{proof_ext}"), "wb") as fh:
+                            fh.write(proof)
+                        orders[order_id]["proof_file"] = f"{order_id}.{proof_ext}"
+                    except OSError:
+                        logging.warning("Could not store the payment proof on disk", exc_info=True)
                 save_config(cfg)
+                _purge_old_proofs()
 
                 async def _notify_owner():
                     try:
@@ -1972,8 +1982,8 @@ async def start_vote_webhook_server():
                                 f"<@{uid}> (**{username}**, `{uid}`) ordered **{product.title()} — {plan_label}** "
                                 f"for **${price}** from the website checkout.\n\n"
                                 f"Check the proof below. If the payment is real, grant access with "
-                                f"`grantpremium` / `noprefix`, then run `premiumorders done {order_id}` "
-                                f"(the buyer gets a DM). To reject it: `premiumorders cancel {order_id}`."
+                                f"Open **Orders** in the dashboard to approve it (it activates automatically for "
+                                f"Premium / No-Prefix) or reject it. Command fallback: `premiumorders done {order_id}` / `cancel {order_id}`."
                             ),
                             color=COLOR_WARNING,
                         )
@@ -2097,6 +2107,35 @@ async def start_vote_webhook_server():
                         return "You need to be a member of this server to send a preview."
                 return await _send_member_message(member, section, preview=True)
 
+            # ── Orders (dashboard) ───────────────────────────────────────
+            def _order_view(order_id: str, o: dict) -> dict:
+                return {
+                    "id": order_id, "uid": str(o.get("uid", "")), "username": o.get("username", "?"),
+                    "product": o.get("product", ""), "plan_id": o.get("plan_id", ""), "plan_label": o.get("plan_label", ""),
+                    "price": o.get("price", ""), "status": o.get("status", "pending"),
+                    "created_at": o.get("created_at"), "decided_at": o.get("decided_at"),
+                    "activated": bool(o.get("activated")), "reason": o.get("reason", ""),
+                    "has_proof": _order_proof_path(o) is not None,
+                }
+
+            def _list_orders(uid: int, admin: bool) -> list:
+                items = [(k, v) for k, v in cfg.get("premium_orders", {}).items()
+                         if admin or str(v.get("uid")) == str(uid)]
+                items.sort(key=lambda kv: kv[1].get("created_at", ""), reverse=True)
+                return [_order_view(k, v) for k, v in items[:300]]
+
+            def _get_order_proof(order_id: str):
+                o = cfg.get("premium_orders", {}).get(order_id)
+                path = _order_proof_path(o) if o else None
+                if not path:
+                    return None
+                with open(path, "rb") as fh:
+                    return fh.read(), os.path.splitext(path)[1].lstrip(".")
+
+            async def _decide_order_cb(order_id: str, decision: str, actor_id: int, activate: bool, reason: str):
+                ok, note, o = await _decide_order(order_id, decision, actor_id, activate=activate, reason=reason)
+                return ok, note, (_order_view(order_id, o) if o else None)
+
             dashboard.build_dashboard_routes(
                 app,
                 client_id=str(bot.user.id),
@@ -2143,6 +2182,10 @@ async def start_vote_webhook_server():
                 get_welcome=_get_welcome,
                 set_welcome=_set_welcome,
                 send_welcome_test=_send_welcome_test,
+                list_orders=_list_orders,
+                get_order_proof=_get_order_proof,
+                decide_order=_decide_order_cb,
+                can_admin=can_manage_access,
             )
             print(f"[{BOT_NAME}] Web dashboard live at {DASHBOARD_REDIRECT_URI.rsplit('/auth/', 1)[0]}/dashboard")
         elif DASHBOARD_CLIENT_SECRET:
@@ -7988,6 +8031,74 @@ async def pfx_paymentmethods(ctx, action: str = "", *, rest: str = ""):
             "Premium is still done by hand with `grantpremium`/`noprefix` after checking `premiumorders`."
         )))
 
+# ── WEBSITE ORDERS (payment proof, approve / reject) ─────────────
+PROOF_DIR = os.path.join(os.path.dirname(CONFIG_PATH), "proofs")
+PROOF_RETENTION_DAYS = 30
+PLAN_DAYS = {"7d": 7, "10d": 10, "15d": 15, "25d": 25, "31d": 31}   # "lifetime" = permanent
+
+def _utcnow() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+def _parse_iso(value) -> Optional[datetime.datetime]:
+    try:
+        dt = datetime.datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+
+def _order_proof_path(order: dict) -> Optional[str]:
+    name = order.get("proof_file")
+    if not name or os.path.basename(name) != name:      # never follow a path out of PROOF_DIR
+        return None
+    path = os.path.join(PROOF_DIR, name)
+    return path if os.path.isfile(path) else None
+
+def _purge_old_proofs() -> None:
+    """Payment screenshots are personal data: keep them only while an order is
+    pending and for PROOF_RETENTION_DAYS after it has been decided."""
+    cutoff = _utcnow() - datetime.timedelta(days=PROOF_RETENTION_DAYS)
+    changed = False
+    for o in cfg.get("premium_orders", {}).values():
+        decided = _parse_iso(o.get("decided_at"))
+        if o.get("proof_file") and o.get("status", "pending") != "pending" and decided and decided < cutoff:
+            path = _order_proof_path(o)
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    logging.warning("Could not delete an old payment proof", exc_info=True)
+            o["proof_file"] = None
+            changed = True
+    if changed:
+        save_config(cfg)
+
+def _activate_order(order: dict):
+    """Grant what an approved order paid for. Returns (ok, message, expires_at|None).
+    A new purchase EXTENDS whatever the buyer still has (and never shortens a
+    permanent grant) — unlike the raw `grantpremium` command, which overwrites."""
+    product, plan_id = order.get("product"), str(order.get("plan_id"))
+    if product not in ("premium", "noprefix"):
+        return False, "Custom badges have to be set up by hand.", None
+    if plan_id != "lifetime" and plan_id not in PLAN_DAYS:
+        return False, f"Unknown plan “{plan_id}”.", None
+    uid = int(order["uid"])
+    users_key, exp_key = ("premium_users", "premium_expiry") if product == "premium" else ("no_prefix_users", "no_prefix_expiry")
+    users, expiry = cfg.setdefault(users_key, []), cfg.setdefault(exp_key, {})
+    already = uid in users
+    if not already:
+        users.append(uid)
+    if already and str(uid) not in expiry:
+        pass                                              # already permanent: leave it alone
+    elif plan_id == "lifetime":
+        expiry.pop(str(uid), None)
+    else:
+        current = _parse_iso(expiry.get(str(uid))) if already else None
+        base = current if (current and current > _utcnow()) else _utcnow()
+        expiry[str(uid)] = (base + datetime.timedelta(days=PLAN_DAYS[plan_id])).isoformat()
+    save_config(cfg)
+    final = _parse_iso(expiry.get(str(uid)))
+    return True, "Activated.", final
+
 async def _dm_order_buyer(order: dict, embed: discord.Embed) -> str:
     """Best-effort DM to whoever placed a website order. Returns a short note
     for the owner saying whether the buyer was reached."""
@@ -7999,6 +8110,45 @@ async def _dm_order_buyer(order: dict, embed: discord.Embed) -> str:
         logging.warning("Could not DM the buyer of website order %s", order.get("uid"), exc_info=True)
         return "Couldn't DM the buyer (DMs closed) — tell them yourself."
 
+async def _decide_order(order_id: str, decision: str, actor_id: int, activate: bool = False, reason: str = ""):
+    """Approve or reject a PENDING order. Returns (ok, message, order). Every state
+    change happens before the first `await`, so two quick clicks can't both apply."""
+    orders = cfg.setdefault("premium_orders", {})
+    o = orders.get(order_id)
+    if not o:
+        return False, "Order not found.", {}
+    if o.get("status", "pending") != "pending":
+        return False, f"This order was already {o.get('status')}.", o
+    label = f"**{str(o.get('product', '')).title()} · {o.get('plan_label', '')}**"
+    if decision == "approve":
+        expires, activated = None, False
+        if activate:
+            ok, msg, expires = _activate_order(o)
+            if not ok:
+                return False, msg, o
+            activated = True
+        o.update(status="fulfilled", decided_at=_utcnow().isoformat(), decided_by=actor_id, activated=activated)
+        if activated:
+            until = "Permanent" if expires is None else f"Active until {discord.utils.format_dt(expires, 'F')}"
+            text = f"Order `{order_id}` — {label} — is verified and activated on your account.\n{until}."
+        elif o.get("product") == "badge":
+            text = f"Order `{order_id}` — {label} — is verified. The team will set up your custom badge shortly."
+        else:
+            text = f"Order `{order_id}` — {label} — has been verified and activated on your account."
+        embed = discord.Embed(title="Your order is approved", description=text + "\n\nThank you for supporting VALLENT EXS!", color=COLOR_SUCCESS)
+    elif decision == "reject":
+        reason = (reason or "").strip()[:200]
+        o.update(status="cancelled", decided_at=_utcnow().isoformat(), decided_by=actor_id, activated=False, reason=reason)
+        text = (f"Order `{order_id}` — {label} — couldn't be verified, so it was cancelled."
+                + (f"\n\n**Reason:** {reason}" if reason else "")
+                + "\n\nIf you think this is a mistake, contact us in the support server and mention the order ID.")
+        embed = discord.Embed(title="Your order was not approved", description=text, color=COLOR_ERROR)
+    else:
+        return False, "Unknown decision.", o
+    save_config(cfg)
+    _purge_old_proofs()
+    return True, await _dm_order_buyer(o, embed), o
+
 @bot.command(name="premiumorders", aliases=["porders"])
 @is_owner_or_staff()
 async def pfx_premiumorders(ctx, action: str = "", order_id: str = ""):
@@ -8008,32 +8158,13 @@ async def pfx_premiumorders(ctx, action: str = "", order_id: str = ""):
     orders = cfg.setdefault("premium_orders", {})
     action = action.lower()
 
-    if action == "done" or action == "fulfilled":
+    if action in ("done", "fulfilled", "cancel"):
         if not order_id or order_id not in orders:
-            return await ctx.send(embed=error_embed("Usage: `premiumorders done <order_id>` — order not found."))
-        orders[order_id]["status"] = "fulfilled"
-        save_config(cfg)
-        o = orders[order_id]
-        buyer_note = await _dm_order_buyer(o, discord.Embed(
-            title="Your order is activated",
-            description=(f"Order `{order_id}` — **{str(o.get('product','')).title()} · {o.get('plan_label','')}** — "
-                         f"has been verified and activated on your account. Thank you for supporting VALLENT EXS!"),
-            color=COLOR_SUCCESS))
-        return await ctx.send(embed=success_embed(f"Order `{order_id}` marked as fulfilled. {buyer_note}"))
-
-    elif action == "cancel":
-        if not order_id or order_id not in orders:
-            return await ctx.send(embed=error_embed("Usage: `premiumorders cancel <order_id>` — order not found."))
-        orders[order_id]["status"] = "cancelled"
-        save_config(cfg)
-        o = orders[order_id]
-        buyer_note = await _dm_order_buyer(o, discord.Embed(
-            title="Your order was not approved",
-            description=(f"Order `{order_id}` — **{str(o.get('product','')).title()} · {o.get('plan_label','')}** — "
-                         f"couldn't be verified, so it was cancelled. If you think this is a mistake, contact us in the "
-                         f"support server and mention the order ID."),
-            color=COLOR_ERROR))
-        return await ctx.send(embed=success_embed(f"Order `{order_id}` marked as cancelled. {buyer_note}"))
+            return await ctx.send(embed=error_embed(f"Usage: `premiumorders {action} <order_id>` — order not found."))
+        ok, note, _ = await _decide_order(order_id, "reject" if action == "cancel" else "approve", ctx.author.id, activate=False)
+        if not ok:
+            return await ctx.send(embed=error_embed(note))
+        return await ctx.send(embed=success_embed(f"Order `{order_id}` marked as {'cancelled' if action == 'cancel' else 'fulfilled'}. {note}"))
 
     else:
         pending = {oid: o for oid, o in orders.items() if o.get("status", "pending") == "pending"}
