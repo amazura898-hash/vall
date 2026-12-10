@@ -39,6 +39,7 @@ import hashlib
 import hmac
 import json
 import re
+import asyncio
 import time
 import logging
 from typing import Callable, Optional, Awaitable
@@ -179,6 +180,11 @@ def build_dashboard_routes(
     get_order_proof: Callable[[str], Optional[tuple]],
     decide_order: Callable[..., Awaitable[tuple]],
     can_admin: Callable[[int], bool],
+    get_perks: Callable[[int], dict],
+    get_warnings: Callable[[int], dict],
+    add_warning: Callable[..., Awaitable[tuple]],
+    remove_warning: Callable[[int, int, int, str], Optional[str]],
+    clear_warnings: Callable[[int, int], None],
 ) -> None:
     """Registers every /auth, /dashboard, and /api route onto the shared
     aiohttp `app` (the same one the top.gg webhook runs on). Everything
@@ -253,6 +259,11 @@ def build_dashboard_routes(
         get_order_proof(order_id) -> (bytes, ext) | None. can_admin(uid) -> bool (bot owner / Moonkeeper).
         decide_order(order_id, "approve"|"reject", actor_uid, activate, reason) -> ASYNC (ok, message, order|None);
         the callback owns the "only pending orders can be decided" rule.
+      - get_perks(uid) -> {"premium": {active, permanent, expires}, "noprefix": {...}, "noprefix_via_premium": bool}.
+      - get_warnings(guild_id) -> {user_id_str: [{"reason","warned_by","timestamp"}]} (only users with warnings);
+        add_warning(guild_id, uid, reason, by_uid) -> ASYNC (error|None, dm_sent); remove_warning(guild_id, uid,
+        index_1_based, timestamp) -> error|None (the timestamp guards against removing the wrong entry);
+        clear_warnings(guild_id, uid).
       - (Overview and AutoMod need no callbacks: they read/act on Discord directly through get_bot().)
       - create_premium_order(uid, username, product, plan_id, plan_label, price, proof, proof_ext)
         -> order_id (str). Called once a logged-in user submits the checkout form on
@@ -1489,6 +1500,126 @@ def build_dashboard_routes(
             return web.json_response({"error": note, "order": order}, status=409 if order else 404)
         return web.json_response({"note": note, "order": order})
 
+    # ---------------- Perks (buyer) ----------------
+    async def api_get_my_perks(request: web.Request) -> web.Response:
+        sess = _session_from_request(request)
+        if not sess:
+            return web.json_response({"error": "not_logged_in"}, status=401)
+        return web.json_response(get_perks(int(sess["uid"])))
+
+    # ---------------- Moderation: warnings ----------------
+    _search_last: dict = {}
+
+    def _person_json(guild, uid: int) -> dict:
+        bot = get_bot()
+        member = guild.get_member(uid)
+        user = member or bot.get_user(uid)
+        return {
+            "id": str(uid),
+            "name": (member.display_name if member else (user.name if user else f"User {uid}")),
+            "avatar": str(user.display_avatar.url) if user else None,
+            "in_server": member is not None,
+        }
+
+    def _warn_json(guild, index: int, w: dict) -> dict:
+        by = w.get("warned_by")
+        return {"index": index, "reason": str(w.get("reason", "")), "timestamp": str(w.get("timestamp", "")),
+                "warned_by": str(by or ""), "warned_by_name": _person_json(guild, int(by))["name"] if by else "Unknown"}
+
+    async def api_get_warnings(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        guild, err = _guild_or_404(guild_id)
+        if err:
+            return err
+        rows = []
+        for uid_str, warns in get_warnings(int(guild_id)).items():
+            if not uid_str.isdigit():
+                continue
+            person = _person_json(guild, int(uid_str))
+            person.update(count=len(warns), last_at=max((str(w.get("timestamp", "")) for w in warns), default=""))
+            rows.append(person)
+        rows.sort(key=lambda r: r["last_at"], reverse=True)
+        return web.json_response({"members": rows[:200], "total": len(rows)})
+
+    async def api_get_member_warnings(request: web.Request) -> web.Response:
+        guild_id, uid = request.match_info["guild_id"], request.match_info["uid"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        guild, err = _guild_or_404(guild_id)
+        if err:
+            return err
+        if not uid.isdigit():
+            return web.json_response({"error": "invalid_user"}, status=400)
+        warns = get_warnings(int(guild_id)).get(uid, [])
+        return web.json_response({"member": _person_json(guild, int(uid)),
+                                  "warnings": [_warn_json(guild, i + 1, w) for i, w in enumerate(warns)]})
+
+    async def api_search_members(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        sess, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        guild, err = _guild_or_404(guild_id)
+        if err:
+            return err
+        q = request.query.get("q", "").strip()[:40]
+        if len(q) < 2:
+            return web.json_response({"members": []})
+        now = time.time()
+        if now - _search_last.get(sess["uid"], 0) < 0.4:
+            return web.json_response({"error": "Slow down a little."}, status=429)
+        _search_last[sess["uid"]] = now
+        found = []
+        try:
+            if q.isdigit():
+                m = guild.get_member(int(q))
+                if m:
+                    found.append(m)
+            if not found:
+                found = await asyncio.wait_for(guild.query_members(query=q, limit=10), timeout=6)
+        except Exception:
+            return web.json_response({"error": "Couldn't search members right now."}, status=502)
+        return web.json_response({"members": [_person_json(guild, m.id) for m in found if not m.bot][:10]})
+
+    async def api_post_warning(request: web.Request) -> web.Response:
+        guild_id, uid = request.match_info["guild_id"], request.match_info["uid"]
+        sess, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard" or not uid.isdigit():
+            return web.json_response({"error": "bad_request"}, status=400)
+        try:
+            reason = str((await request.json()).get("reason") or "")
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+        error, dm_sent = await add_warning(int(guild_id), int(uid), reason, int(sess["uid"]))
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response({"ok": True, "dm_sent": dm_sent})
+
+    async def api_delete_warning(request: web.Request) -> web.Response:
+        guild_id, uid = request.match_info["guild_id"], request.match_info["uid"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard" or not uid.isdigit():
+            return web.json_response({"error": "bad_request"}, status=400)
+        if request.query.get("all") == "1":
+            clear_warnings(int(guild_id), int(uid))
+            return web.json_response({"ok": True})
+        try:
+            index = int(request.query["index"])
+        except (KeyError, ValueError):
+            return web.json_response({"error": "missing_index"}, status=400)
+        error = remove_warning(int(guild_id), int(uid), index, request.query.get("ts", ""))
+        if error:
+            return web.json_response({"error": error}, status=409)
+        return web.json_response({"ok": True})
+
     app.router.add_get("/auth/discord/login", handle_login)
     app.router.add_get("/auth/discord/callback", handle_callback)
     app.router.add_get("/auth/discord/logout", handle_logout)
@@ -1501,6 +1632,12 @@ def build_dashboard_routes(
     app.router.add_get("/api/payment-methods", api_get_payment_methods)
     app.router.add_get("/api/premium/plans", api_get_premium_plans)
     app.router.add_get("/api/orders", api_get_my_orders)
+    app.router.add_get("/api/me/perks", api_get_my_perks)
+    app.router.add_get("/api/guilds/{guild_id}/warnings", api_get_warnings)
+    app.router.add_get("/api/guilds/{guild_id}/warnings/{uid}", api_get_member_warnings)
+    app.router.add_post("/api/guilds/{guild_id}/warnings/{uid}", api_post_warning)
+    app.router.add_delete("/api/guilds/{guild_id}/warnings/{uid}", api_delete_warning)
+    app.router.add_get("/api/guilds/{guild_id}/members/search", api_search_members)
     app.router.add_get("/api/admin/orders", api_get_admin_orders)
     app.router.add_get("/api/admin/orders/{order_id}/proof", api_get_admin_order_proof)
     app.router.add_post("/api/admin/orders/{order_id}/decision", api_post_admin_order_decision)
@@ -2051,6 +2188,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .oc-actions .btn, .oc-reject-row .btn{ flex:1; }
     .quick-links{ margin-top:-10px; }
   }
+  /* ---------- Moderation + perks ---------- */
+  button.row-click{ width:100%; text-align:left; border:none; border-bottom:1px solid var(--line); color:var(--ink); font-family:var(--font-ui); cursor:pointer; transition:background .15s ease; }
+  button.row-click:last-child{ border-bottom:none; }
+  button.row-click:hover{ background:var(--surface-3); }
+  .mod-member{ display:flex; align-items:center; gap:12px; width:100%; min-width:0; }
+  .mod-member .row-actions{ width:auto; justify-content:flex-end; }
+  .mod-member .row-main{ min-width:0; flex:1 1 0; }
+  .mod-avatar{ width:34px; height:34px; border-radius:50%; background:var(--surface-3); object-fit:cover; flex-shrink:0; }
+  .mod-detail{ margin-bottom:26px; padding:16px; background:var(--surface-2); border:1px solid var(--line-2); border-radius:12px; }
+  .mod-detail .row-list{ background:var(--surface); }
+  .mod-detail .row-item{ background:transparent; }
+  .perk-grid{ display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:22px; }
+  .perk-card{ display:flex; flex-direction:column; align-items:flex-start; gap:10px; padding:16px 18px; background:var(--surface); border:1px solid var(--line); border-radius:12px; }
+  .perk-card-top{ display:flex; align-items:center; justify-content:space-between; gap:10px; width:100%; }
+  .perk-card-title{ font-weight:600; font-size:15px; }
+  .perk-card-line{ font-size:13.5px; color:var(--muted); }
+  @media (max-width:620px){ .perk-grid{ grid-template-columns:1fr; } }
 </style>
 </head>
 <body>
@@ -2570,7 +2724,7 @@ function setBadge(card, enabled) {
 
 async function renderGuildEditor(guildId, me) {
   app.innerHTML = '<div class="loading">Loading server settings…</div>';
-  const [lvlRes, chRes, rolesRes, catRes, anRes, asRes, tixRes, compRes, emojiRes, vfRes, ovRes, arRes, amRes, wcRes] = await Promise.all([
+  const [lvlRes, chRes, rolesRes, catRes, anRes, asRes, tixRes, compRes, emojiRes, vfRes, ovRes, arRes, amRes, wcRes, modRes] = await Promise.all([
     api(`/api/guilds/${guildId}/leveling`),
     api(`/api/guilds/${guildId}/channels`),
     api(`/api/guilds/${guildId}/roles`),
@@ -2585,6 +2739,7 @@ async function renderGuildEditor(guildId, me) {
     api(`/api/guilds/${guildId}/autoresponse`),
     api(`/api/guilds/${guildId}/automod`),
     api(`/api/guilds/${guildId}/welcome`),
+    api(`/api/guilds/${guildId}/warnings`),
   ]);
   if (lvlRes.status === 403 || lvlRes.status === 404) {
     app.innerHTML = `<div class="loading">You don't have access to manage this server.</div>`;
@@ -4207,6 +4362,113 @@ async function renderGuildEditor(guildId, me) {
     }; });
   }
 
+  // ---------------- Moderation (warnings) ----------------
+  let modData = null;
+  if (modRes && modRes.ok) { const raw = await modRes.json(); modData = { members: Array.isArray(raw.members) ? raw.members : [], total: raw.total || 0 }; }
+  let modCard = null;
+  if (modData) {
+    ICON.moderation = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6l8-4z"/><path d="M12 8v4.5M12 15.5v.01"/></svg>';
+    modCard = makePanelPage('moderation', accent(ICON.moderation), 'Moderation', 'Warn members and review their warnings.', false, `
+      <div class="inline-form" style="border-top:none;padding-top:0;">
+        <h3>Find a member</h3>
+        <div class="field"><label for="modQuery">Search by name or ID</label><input type="text" id="modQuery" placeholder="Start typing a name…" autocomplete="off"></div>
+        <div class="row-list" id="modResults" hidden></div>
+      </div>
+      <div id="modDetail" hidden></div>
+      <div class="list-head"><h3>Members with warnings</h3><span class="soon-note" id="modCount"></span></div>
+      <div class="row-list" id="modList"></div>`);
+    const stray = modCard.querySelector('.status-badge'); if (stray) stray.remove();   // no on/off switch for this one
+    const $ = (sel) => modCard.querySelector(sel);
+    const base = `/api/guilds/${guildId}`;
+    const personHtml = (p, extra) => `
+      <div class="mod-member">
+        ${p.avatar ? `<img class="mod-avatar" src="${escHtml(p.avatar)}" alt="" loading="lazy">` : `<div class="mod-avatar"></div>`}
+        <div class="row-main"><div class="row-title">${escHtml(p.name)}</div><div class="row-sub mono" style="-webkit-line-clamp:1;">${escHtml(p.id)}</div></div>
+        ${extra || ''}
+      </div>`;
+
+    function renderModList() {
+      const list = $('#modList'); list.innerHTML = '';
+      $('#modCount').textContent = modData.total ? `${modData.total} member${modData.total > 1 ? 's' : ''}` : '';
+      if (!modData.members.length) { list.appendChild(el(`<div class="row-empty">No one has warnings yet. Search for a member above to warn them.</div>`)); return; }
+      modData.members.forEach(m => {
+        const row = el(`<button type="button" class="row-item row-click">${personHtml(m, `<div class="row-actions"><span class="tag-chip tag-chip-accent">${m.count} warning${m.count > 1 ? 's' : ''}</span></div>`)}</button>`);
+        row.onclick = () => openMember(m);
+        list.appendChild(row);
+      });
+    }
+    async function refreshList() {
+      const r = await api(`${base}/warnings`);
+      if (r.ok) { const raw = await r.json(); modData = { members: Array.isArray(raw.members) ? raw.members : [], total: raw.total || 0 }; renderModList(); }
+    }
+    async function openMember(person) {
+      const box = $('#modDetail'); box.hidden = false; box.innerHTML = `<div class="mod-detail"><div class="soon-note">Loading…</div></div>`;
+      box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const r = await jsonCall(`${base}/warnings/${encodeURIComponent(person.id)}`, 'GET');
+      if (!r.ok) { box.innerHTML = `<div class="mod-detail"><div class="soon-note">Couldn’t load this member. Try again.</div></div>`; return; }
+      const { member, warnings } = r.data;
+      const card = el(`
+        <div class="mod-detail">
+          <div class="mod-detail-head">${personHtml(member, `<div class="row-actions"><button type="button" class="btn btn-ghost btn-sm" data-act="close">Close</button></div>`)}</div>
+          <div class="row-list" id="modWarns" style="margin:14px 0 18px;"></div>
+          <div class="field" style="margin-bottom:10px;"><label for="modReason">Add a warning</label>
+            <input type="text" id="modReason" maxlength="300" placeholder="Reason (optional)" ${member.in_server ? '' : 'disabled'}></div>
+          ${member.in_server ? '' : `<div class="soon-note" style="margin:0 0 10px;">This user isn’t in the server anymore, so you can’t warn them. You can still remove their old warnings.</div>`}
+          <div class="save-row" style="margin-top:0;padding-top:14px;">
+            <button type="button" class="btn btn-primary" data-act="warn" ${member.in_server ? '' : 'disabled'}>Warn member</button>
+            ${warnings.length ? `<button type="button" class="btn btn-ghost" data-act="clear">Clear all</button>` : ''}
+            <span class="save-status" id="modStatus"></span>
+          </div>
+        </div>`);
+      const status = card.querySelector('#modStatus');
+      const wl = card.querySelector('#modWarns');
+      if (!warnings.length) wl.appendChild(el(`<div class="row-empty">No warnings.</div>`));
+      warnings.forEach(w => {
+        const row = el(`<div class="row-item"><div class="row-main"><div class="row-title" style="font-weight:500;">${escHtml(w.reason || 'No reason provided.')}</div><div class="row-sub">by ${escHtml(w.warned_by_name)} · ${escHtml(timeAgo(w.timestamp))}</div></div><div class="row-actions"><button type="button" class="btn btn-ghost btn-sm">Remove</button></div></div>`);
+        armedClick(row.querySelector('button'), async () => {
+          const d = await jsonCall(`${base}/warnings/${encodeURIComponent(member.id)}?index=${w.index}&ts=${encodeURIComponent(w.timestamp)}`, 'DELETE');
+          if (d.ok) { await refreshList(); openMember(member); } else flash(status, d.data.error || 'Could not remove it.', false);
+        });
+        wl.appendChild(row);
+      });
+      card.querySelector('[data-act="close"]').onclick = () => { box.hidden = true; box.innerHTML = ''; };
+      const warnBtn = card.querySelector('[data-act="warn"]');
+      warnBtn.onclick = async () => {
+        warnBtn.disabled = true; flash(status, 'Saving…');
+        const d = await jsonCall(`${base}/warnings/${encodeURIComponent(member.id)}`, 'POST', { reason: card.querySelector('#modReason').value });
+        if (d.ok) { await refreshList(); await openMember(member); const s2 = $('#modStatus'); if (s2) flash(s2, d.data.dm_sent ? 'Warned. They were notified by DM.' : 'Warned. Their DMs are closed, so they weren’t notified.', true); }
+        else { warnBtn.disabled = false; flash(status, d.data.error || 'Could not warn this member.', false); }
+      };
+      const clearBtn = card.querySelector('[data-act="clear"]');
+      if (clearBtn) armedClick(clearBtn, async () => {
+        const d = await jsonCall(`${base}/warnings/${encodeURIComponent(member.id)}?all=1`, 'DELETE');
+        if (d.ok) { await refreshList(); openMember(member); } else flash(status, d.data.error || 'Could not clear the warnings.', false);
+      });
+      box.innerHTML = ''; box.appendChild(card);
+    }
+
+    let searchTimer = null, searchSeq = 0;
+    $('#modQuery').oninput = (e) => {
+      const q = e.target.value.trim(), out = $('#modResults');
+      clearTimeout(searchTimer);
+      if (q.length < 2) { out.hidden = true; out.innerHTML = ''; return; }
+      searchTimer = setTimeout(async () => {
+        const seq = ++searchSeq;
+        const r = await jsonCall(`${base}/members/search?q=${encodeURIComponent(q)}`, 'GET');
+        if (seq !== searchSeq) return;            // a newer search is already running
+        out.innerHTML = ''; out.hidden = false;
+        if (!r.ok) { out.appendChild(el(`<div class="row-empty">${escHtml(r.data.error || 'Search failed.')}</div>`)); return; }
+        if (!r.data.members.length) { out.appendChild(el(`<div class="row-empty">No members found.</div>`)); return; }
+        r.data.members.forEach(m => {
+          const row = el(`<button type="button" class="row-item row-click">${personHtml(m)}</button>`);
+          row.onclick = () => { out.hidden = true; out.innerHTML = ''; $('#modQuery').value = ''; openMember(m); };
+          out.appendChild(row);
+        });
+      }, 300);
+    };
+    renderModList();
+  }
+
   // ---------------- Overview ----------------
   {
     const systems = [
@@ -4281,7 +4543,8 @@ async function renderGuildEditor(guildId, me) {
   if (arData) addSidebarItem('autoresponse', ICON.autoresponse, 'Auto-Response', (arData.enabled && arData.entries.length) ? 'on' : 'off');
   if (amData) addSidebarItem('automod', ICON.automod, 'AutoMod', amOn() ? 'on' : 'off');
   sidebarNav.appendChild(el(`<div class="sidebar-divider"></div>`));
-  addSidebarComingSoon('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6l8-4z"/></svg>', 'Moderation');
+  if (modData) addSidebarItem('moderation', ICON.moderation, 'Moderation', '');
+  else addSidebarComingSoon('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6l8-4z"/></svg>', 'Moderation');
   if (!vfData) {
   addSidebarComingSoon('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 12l2 2 4-4M7.5 3.5L12 2l4.5 1.5L18 8l-1 8-5 4-5-4-1-8z"/></svg>', 'Verification');
   }
@@ -4430,6 +4693,17 @@ async function renderMyOrders(me) {
   const wrap = el(`<div class="orders-wrap"><h1 class="page-title">My orders</h1><p class="page-sub">Everything you’ve bought from the website, and where each order stands.</p><div id="ocList"></div></div>`);
   app.appendChild(wrap);
   const list = wrap.querySelector('#ocList');
+  const perksRes = await jsonCall('/api/me/perks', 'GET');
+  if (perksRes.ok && perksRes.data && perksRes.data.premium && perksRes.data.noprefix) {   // optional extra: never block the order list
+    const pk = perksRes.data;
+    const state = (st) => st.permanent ? { line: 'Active — permanent', cls: 'on' } : (st.active ? { line: st.expires ? 'Active until ' + new Date(st.expires).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'Active', cls: 'on' } : { line: 'Not active', cls: 'off' });
+    const card = (title, st, note, renewHref) => { const s = state(st); return `
+      <div class="perk-card"><div class="perk-card-top"><span class="perk-card-title">${title}</span><span class="status-badge ${s.cls}">${s.cls === 'on' ? 'Active' : 'Inactive'}</span></div>
+        <div class="perk-card-line">${escHtml(note || s.line)}</div>
+        <a class="btn btn-ghost btn-sm" href="${renewHref}">${s.cls === 'on' && !st.permanent ? 'Extend' : (st.permanent ? 'Details' : 'Get it')}</a></div>`; };
+    const nopNote = pk.noprefix_via_premium ? 'Included with your Premium' : null;
+    wrap.insertBefore(el(`<div class="perk-grid">${card('Premium', pk.premium, null, 'https://vallentexs.web.id/pricing.html')}${card('No-Prefix', pk.noprefix_via_premium ? Object.assign({}, pk.premium) : pk.noprefix, nopNote, 'https://vallentexs.web.id/pricing.html')}</div>`), list);
+  }
   const r = await jsonCall('/api/orders', 'GET');
   if (!r.ok) { list.appendChild(el(`<div class="panel">Couldn’t load your orders. Try again in a moment.</div>`)); return; }
   if (!r.data.orders.length) {
@@ -4443,8 +4717,9 @@ function adminOrderCard(o, onChange) {
   const canActivate = o.product === 'premium' || o.product === 'noprefix';
   const pending = o.status === 'pending';
   let decided = '';
-  if (o.status === 'fulfilled') decided = (o.activated ? 'Approved and activated automatically' : 'Approved (activate manually)') + (o.decided_at ? ' · ' + timeAgo(o.decided_at) : '');
-  if (o.status === 'cancelled') decided = 'Rejected' + (o.decided_at ? ' · ' + timeAgo(o.decided_at) : '') + (o.reason ? ' — ' + o.reason : '');
+  const by = o.decided_by_name ? ' by ' + o.decided_by_name : '';
+  if (o.status === 'fulfilled') decided = (o.activated ? 'Approved and activated automatically' : 'Approved (activate manually)') + by + (o.decided_at ? ' · ' + timeAgo(o.decided_at) : '');
+  if (o.status === 'cancelled') decided = 'Rejected' + by + (o.decided_at ? ' · ' + timeAgo(o.decided_at) : '') + (o.reason ? ' — ' + o.reason : '');
   const card = el(`
     <div class="oc">
       <div class="oc-main">
