@@ -2115,6 +2115,7 @@ async def start_vote_webhook_server():
                     "price": o.get("price", ""), "status": o.get("status", "pending"),
                     "created_at": o.get("created_at"), "decided_at": o.get("decided_at"),
                     "activated": bool(o.get("activated")), "reason": o.get("reason", ""),
+                    "decided_by_name": (lambda u: (u.name if u else None))(bot.get_user(int(o["decided_by"]))) if o.get("decided_by") else None,
                     "has_proof": _order_proof_path(o) is not None,
                 }
 
@@ -2135,6 +2136,64 @@ async def start_vote_webhook_server():
             async def _decide_order_cb(order_id: str, decision: str, actor_id: int, activate: bool, reason: str):
                 ok, note, o = await _decide_order(order_id, decision, actor_id, activate=activate, reason=reason)
                 return ok, note, (_order_view(order_id, o) if o else None)
+
+            # ── Perks + Warnings (dashboard) ─────────────────────────────
+            def _perk_state(uid: int, users_key: str, exp_key: str) -> dict:
+                if uid not in cfg.get(users_key, []):
+                    return {"active": False, "permanent": False, "expires": None}
+                raw = cfg.get(exp_key, {}).get(str(uid))
+                if not raw:
+                    return {"active": True, "permanent": True, "expires": None}
+                exp = _parse_iso(raw)
+                if exp and exp <= _utcnow():
+                    return {"active": False, "permanent": False, "expires": exp.isoformat()}
+                return {"active": True, "permanent": False, "expires": exp.isoformat() if exp else None}
+
+            def _get_perks(uid: int) -> dict:
+                prem = _perk_state(uid, "premium_users", "premium_expiry")
+                nop = _perk_state(uid, "no_prefix_users", "no_prefix_expiry")
+                return {"premium": prem, "noprefix": nop, "noprefix_via_premium": bool(prem["active"] and not nop["active"])}
+
+            def _get_warnings(guild_id: int) -> dict:
+                return {k: v for k, v in guild_cfg(cfg, guild_id).get("warnings", {}).items() if v}
+
+            async def _add_warning(guild_id: int, uid: int, reason: str, by_uid: int):
+                reason = (reason or "").strip() or "No reason provided."
+                if len(reason) > 300:
+                    return "The reason can be at most 300 characters.", False
+                guild = bot.get_guild(guild_id)
+                if not guild:
+                    return "Server not found.", False
+                member = guild.get_member(uid)
+                if member is None:
+                    try:
+                        member = await guild.fetch_member(uid)
+                    except Exception:
+                        return "That user isn't in this server.", False
+                if member.bot:
+                    return "Bots can't be warned.", False
+                warns = guild_cfg(cfg, guild_id).setdefault("warnings", {}).setdefault(str(uid), [])
+                if len(warns) >= 100:
+                    return "This member already has 100 warnings — clear some first.", False
+                warns.append({"reason": reason, "warned_by": by_uid, "timestamp": discord.utils.utcnow().isoformat()})
+                save_config(cfg)
+                try:
+                    await member.send(embed=base_embed(f"You were warned in {guild.name}", f"Reason: {reason}", color=COLOR_WARNING))
+                    return None, True
+                except Exception:
+                    return None, False
+
+            def _remove_warning(guild_id: int, uid: int, index: int, timestamp: str) -> Optional[str]:
+                warns = guild_cfg(cfg, guild_id).get("warnings", {}).get(str(uid), [])
+                if not 1 <= index <= len(warns) or warns[index - 1].get("timestamp") != timestamp:
+                    return "That list is out of date — reload and try again."
+                warns.pop(index - 1)
+                save_config(cfg)
+                return None
+
+            def _clear_warnings(guild_id: int, uid: int) -> None:
+                guild_cfg(cfg, guild_id).setdefault("warnings", {})[str(uid)] = []
+                save_config(cfg)
 
             dashboard.build_dashboard_routes(
                 app,
@@ -2186,6 +2245,11 @@ async def start_vote_webhook_server():
                 get_order_proof=_get_order_proof,
                 decide_order=_decide_order_cb,
                 can_admin=can_manage_access,
+                get_perks=_get_perks,
+                get_warnings=_get_warnings,
+                add_warning=_add_warning,
+                remove_warning=_remove_warning,
+                clear_warnings=_clear_warnings,
             )
             print(f"[{BOT_NAME}] Web dashboard live at {DASHBOARD_REDIRECT_URI.rsplit('/auth/', 1)[0]}/dashboard")
         elif DASHBOARD_CLIENT_SECRET:
