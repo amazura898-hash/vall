@@ -175,6 +175,10 @@ def build_dashboard_routes(
     get_welcome: Callable[[int], dict],
     set_welcome: Callable[[int, str, dict], Optional[str]],
     send_welcome_test: Callable[[int, str, int], Awaitable[Optional[str]]],
+    list_orders: Callable[[int, bool], list],
+    get_order_proof: Callable[[str], Optional[tuple]],
+    decide_order: Callable[..., Awaitable[tuple]],
+    can_admin: Callable[[int], bool],
 ) -> None:
     """Registers every /auth, /dashboard, and /api route onto the shared
     aiohttp `app` (the same one the top.gg webhook runs on). Everything
@@ -245,6 +249,10 @@ def build_dashboard_routes(
       - get_welcome(guild_id) -> {"welcome": {...}, "goodbye": {...}} (each: enabled, channel_id, embed, title,
         color, message); set_welcome(guild_id, section, partial dict) -> error|None;
         send_welcome_test(guild_id, section, user_id) -> ASYNC, posts a preview using the caller as the member.
+      - list_orders(uid, admin) -> [order dict]: the caller's own orders, or EVERY order when admin=True.
+        get_order_proof(order_id) -> (bytes, ext) | None. can_admin(uid) -> bool (bot owner / Moonkeeper).
+        decide_order(order_id, "approve"|"reject", actor_uid, activate, reason) -> ASYNC (ok, message, order|None);
+        the callback owns the "only pending orders can be decided" rule.
       - (Overview and AutoMod need no callbacks: they read/act on Discord directly through get_bot().)
       - create_premium_order(uid, username, product, plan_id, plan_label, price, proof, proof_ext)
         -> order_id (str). Called once a logged-in user submits the checkout form on
@@ -368,6 +376,7 @@ def build_dashboard_routes(
             "username": sess["username"],
             "avatar": sess["avatar"],
             "guilds": guilds,
+            "is_admin": bool(can_admin(int(sess["uid"]))),
         })
 
     def _require_guild_access(request: web.Request, guild_id: str):
@@ -1424,6 +1433,62 @@ def build_dashboard_routes(
         return web.json_response({"ok": True})
 
 
+    # ---------------- Orders: buyer view + admin review ----------------
+    def _require_admin(request: web.Request):
+        sess = _session_from_request(request)
+        if not sess:
+            return None, web.json_response({"error": "not_logged_in"}, status=401)
+        if not can_admin(int(sess["uid"])):
+            return None, web.json_response({"error": "forbidden"}, status=403)
+        return sess, None
+
+    async def api_get_my_orders(request: web.Request) -> web.Response:
+        sess = _session_from_request(request)
+        if not sess:
+            return web.json_response({"error": "not_logged_in"}, status=401)
+        return web.json_response({"orders": list_orders(int(sess["uid"]), False)})
+
+    async def api_get_admin_orders(request: web.Request) -> web.Response:
+        sess, err = _require_admin(request)
+        if err:
+            return err
+        return web.json_response({"orders": list_orders(int(sess["uid"]), True)})
+
+    async def api_get_admin_order_proof(request: web.Request) -> web.Response:
+        _, err = _require_admin(request)
+        if err:
+            return err
+        found = get_order_proof(request.match_info["order_id"])
+        if not found:
+            return web.json_response({"error": "no_proof"}, status=404)
+        data, ext = found
+        ctype = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}.get(ext)
+        if not ctype:
+            return web.json_response({"error": "no_proof"}, status=404)
+        return web.Response(body=data, content_type=ctype, headers={
+            "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'inline; filename="proof-{request.match_info["order_id"]}.{ext}"',
+        })
+
+    async def api_post_admin_order_decision(request: web.Request) -> web.Response:
+        sess, err = _require_admin(request)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        try:
+            body = await request.json()
+            decision = str(body["decision"])
+        except Exception:
+            return web.json_response({"error": "invalid_request"}, status=400)
+        if decision not in ("approve", "reject"):
+            return web.json_response({"error": "Unknown decision."}, status=400)
+        ok, note, order = await decide_order(request.match_info["order_id"], decision, int(sess["uid"]),
+                                             bool(body.get("activate", False)), str(body.get("reason") or "")[:200])
+        if not ok:
+            return web.json_response({"error": note, "order": order}, status=409 if order else 404)
+        return web.json_response({"note": note, "order": order})
+
     app.router.add_get("/auth/discord/login", handle_login)
     app.router.add_get("/auth/discord/callback", handle_callback)
     app.router.add_get("/auth/discord/logout", handle_logout)
@@ -1435,6 +1500,10 @@ def build_dashboard_routes(
     app.router.add_patch("/api/me/idcardbg", api_patch_idcardbg)
     app.router.add_get("/api/payment-methods", api_get_payment_methods)
     app.router.add_get("/api/premium/plans", api_get_premium_plans)
+    app.router.add_get("/api/orders", api_get_my_orders)
+    app.router.add_get("/api/admin/orders", api_get_admin_orders)
+    app.router.add_get("/api/admin/orders/{order_id}/proof", api_get_admin_order_proof)
+    app.router.add_post("/api/admin/orders/{order_id}/decision", api_post_admin_order_decision)
     app.router.add_get("/api/payment-methods/qris", api_get_qris_image)
     app.router.add_post("/api/premium/order", api_post_premium_order)
     app.router.add_get("/api/guilds/{guild_id}/overview", api_get_overview)
@@ -1546,6 +1615,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   @media (max-width:640px){ .brand-site-link, .topbar-sep, .topbar-section{ display:none; } .topbar-row{ padding:0 16px; } }
   .userchip{ display:flex; align-items:center; gap:9px; font-size:13.5px; color:var(--ink-2); }
   .userchip img{ width:26px; height:26px; border-radius:50%; }
+  .userchip span{ max-width:150px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .brand, #navRight .btn{ white-space:nowrap; }
+  @media (max-width:520px){ .userchip span{ max-width:84px; } }
 
   /* ---------- Buttons ---------- */
   .btn{ display:inline-flex; align-items:center; justify-content:center; gap:8px; padding:9px 16px; font-family:var(--font-ui); font-weight:600; font-size:13.5px; border-radius:8px; border:1px solid transparent; cursor:pointer; transition:background .15s ease, border-color .15s ease, opacity .15s ease; }
@@ -1935,6 +2007,50 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .wc-layout{ grid-template-columns:1fr; gap:20px; }
     .wc-preview-wrap{ position:static; order:-1; }
   }
+  /* ---------- Orders ---------- */
+  .nav-link{ font-size:14px; color:var(--muted); padding:6px 10px; border-radius:8px; transition:color .15s ease, background .15s ease; }
+  .nav-link:hover{ color:var(--ink); background:var(--surface); }
+  @media (max-width:760px){ .nav-link{ display:none; } }
+  .quick-links{ display:flex; gap:8px; flex-wrap:wrap; margin:-18px 0 26px; }
+  .orders-wrap{ max-width:860px; margin:0 auto; }
+  .oc{ display:grid; grid-template-columns:minmax(0,1fr) auto; gap:18px; padding:18px; margin-bottom:12px; background:var(--surface); border:1px solid var(--line); border-radius:12px; }
+  .oc.oc-single{ grid-template-columns:1fr; }
+  .oc-top{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  .oc-title{ font-weight:600; font-size:16px; overflow-wrap:anywhere; }
+  .oc-meta{ display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:4px; font-size:13.5px; color:var(--muted); }
+  .oc-buyer{ display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px; margin-top:12px; font-size:14px; }
+  .oc-buyer-name{ font-weight:600; overflow-wrap:anywhere; }
+  .oc-uid{ font-size:12.5px; color:var(--muted-2); }
+  .oc-note{ margin-top:10px; font-size:13.5px; line-height:1.5; color:var(--muted); overflow-wrap:anywhere; }
+  .oc-actions{ display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; }
+  .oc-reject{ display:flex; flex-direction:column; gap:8px; margin-top:14px; }
+  .oc-reject input{ width:100%; background:var(--void); border:1px solid var(--line-2); border-radius:8px; padding:9px 12px; color:var(--ink); font-family:var(--font-ui); font-size:14.5px; outline:none; }
+  .oc-reject input:focus{ border-color:var(--crimson); box-shadow:0 0 0 3px var(--accent-soft); }
+  .oc-reject-row{ display:flex; gap:8px; flex-wrap:wrap; }
+  .oc-status{ margin-top:8px; min-height:0; }
+  .oc-status:empty{ display:none; }
+  .oc-side{ width:132px; }
+  .oc-proof{ display:block; width:132px; height:132px; padding:0; border:1px solid var(--line-2); border-radius:10px; overflow:hidden; background:var(--void); cursor:zoom-in; }
+  .oc-proof img{ display:block; width:100%; height:100%; object-fit:cover; }
+  .oc-noproof{ width:132px; height:132px; display:flex; align-items:center; justify-content:center; text-align:center; padding:10px; font-size:12.5px; color:var(--muted-2); border:1px dashed var(--line-3); border-radius:10px; }
+  .oc-count{ display:inline-block; min-width:20px; padding:0 6px; margin-left:4px; font-size:12px; font-weight:700; line-height:20px; text-align:center; color:#fff; background:var(--accent); border-radius:100px; }
+  .oc-count[hidden]{ display:none; }
+  .oc-refresh{ margin-left:auto; align-self:center; margin-bottom:4px; }
+  .oc-toast{ margin-bottom:14px; padding:11px 14px; font-size:14px; line-height:1.45; color:var(--ok); background:var(--ok-soft); border:1px solid rgba(63,182,127,0.3); border-radius:10px; overflow-wrap:anywhere; }
+  .oc-toast.err{ color:var(--gold); background:rgba(232,171,79,0.10); border-color:rgba(232,171,79,0.3); }
+  .orders-empty{ text-align:center; padding:36px 20px; }
+  .orders-empty h2{ font-size:18px; margin-bottom:6px; }
+  .orders-empty p{ color:var(--muted); font-size:14.5px; margin-bottom:16px; }
+  .orders-empty p:last-child{ margin-bottom:0; }
+  .status-badge.warn{ background:rgba(232,171,79,0.15); color:var(--gold); }
+  .lightbox.proof img{ max-width:min(94vw,720px); padding:0; background:none; }
+  @media (max-width:620px){
+    .oc{ grid-template-columns:1fr; }
+    .oc-side{ order:-1; width:100%; }
+    .oc-proof, .oc-noproof{ width:100%; height:auto; aspect-ratio:16/9; }
+    .oc-actions .btn, .oc-reject-row .btn{ flex:1; }
+    .quick-links{ margin-top:-10px; }
+  }
 </style>
 </head>
 <body>
@@ -1997,7 +2113,7 @@ function attachEmojiPicker(inputEl, customEmojis) {
   function updatePickBtnFace() {
     const v = (inputEl.value || '').trim();
     const custom = customEmojis.find(e => e.tag === v);
-    pickBtn.innerHTML = custom ? `<img src="${custom.url}">` : (v && !v.startsWith('<') ? v : '🙂');
+    pickBtn.innerHTML = custom ? `<img src="${escHtml(custom.url)}">` : (v && !v.startsWith('<') ? v : '🙂');
   }
   updatePickBtnFace();
   inputEl.addEventListener('input', updatePickBtnFace);
@@ -2020,7 +2136,7 @@ function attachEmojiPicker(inputEl, customEmojis) {
     if (customEmojis.length) {
       const customGrid = el(`<div class="emoji-grid"></div>`);
       customEmojis.forEach(ce => {
-        const b = el(`<button type="button" title=":${ce.name}:"><img src="${ce.url}"></button>`);
+        const b = el(`<button type="button" title=":${escHtml(ce.name)}:"><img src="${escHtml(ce.url)}"></button>`);
         b.onclick = () => { inputEl.value = ce.tag; inputEl.dispatchEvent(new Event('input')); pop.classList.remove('open'); };
         customGrid.appendChild(b);
       });
@@ -2042,8 +2158,10 @@ function attachEmojiPicker(inputEl, customEmojis) {
 function renderNav(me) {
   navRight.innerHTML = '';
   if (!me.logged_in) return;
-  const chip = el(`<div style="display:flex;align-items:center;gap:16px;">
-    <div class="userchip">${me.avatar ? `<img src="${me.avatar}">` : ''}<span>${me.username}</span></div>
+  const chip = el(`<div style="display:flex;align-items:center;gap:12px;">
+    <a href="/dashboard/orders" class="nav-link">My orders</a>
+    ${me.is_admin ? '<a href="/dashboard/admin" class="nav-link">Orders</a>' : ''}
+    <div class="userchip">${me.avatar ? `<img src="${escHtml(me.avatar)}">` : ''}<span>${escHtml(me.username)}</span></div>
     <a href="/auth/discord/logout" class="btn btn-ghost">Log Out</a>
   </div>`);
   navRight.appendChild(chip);
@@ -2072,8 +2190,8 @@ function copyText(text, btn) {
   t.remove(); done();
 }
 
-function openLightbox(src) {
-  const lb = el(`<div class="lightbox" role="dialog" aria-label="QRIS code"><img src="${src}" alt="QRIS code"></div>`);
+function openLightbox(src, variant) {
+  const lb = el(`<div class="lightbox ${variant || ''}" role="dialog" aria-label="Enlarged image"><img src="${escHtml(src)}" alt=""></div>`);
   const close = () => { lb.remove(); document.removeEventListener('keydown', onKey); };
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   lb.onclick = close;
@@ -2219,8 +2337,8 @@ async function renderCheckout(me) {
           <li>Questions? Mention order #${escHtml(orderId)} in the support server.</li>
         </ul>
         <div class="co-done-actions">
-          <a href="/dashboard" class="btn btn-primary">Back to dashboard</a>
-          <a href="https://discord.gg/ahHan43mqe" class="btn btn-ghost">Support server</a>
+          <a href="/dashboard/orders" class="btn btn-primary">View my orders</a>
+          <a href="/dashboard" class="btn btn-ghost">Back to dashboard</a>
         </div>
       </div>`));
   }
@@ -2267,12 +2385,13 @@ async function renderGuildPicker(me) {
   app.innerHTML = '';
   app.appendChild(await buildCustomizationCard(me));
   app.appendChild(el(`<h1 class="page-title">Your Servers</h1><p class="page-sub">Pick a server to configure. Only servers where VALLENT EXS is present and you have Manage Server show as available.</p>`));
+  app.appendChild(el(`<div class="quick-links"><a class="btn btn-ghost btn-sm" href="/dashboard/orders">My orders</a>${me.is_admin ? '<a class="btn btn-ghost btn-sm" href="/dashboard/admin">Manage orders</a>' : ''}</div>`));
   const grid = el('<div class="guild-grid"></div>');
   me.guilds.forEach(g => {
     const card = el(`
       <div class="guild-card ${g.bot_present ? '' : 'disabled'}">
         ${g.icon ? `<img class="guild-icon" src="${g.icon}">` : `<div class="guild-icon"></div>`}
-        <div><div class="guild-name">${g.name}</div><div class="guild-note">${g.bot_present ? 'Manage settings' : 'Bot not in this server'}</div></div>
+        <div><div class="guild-name">${escHtml(g.name)}</div><div class="guild-note">${g.bot_present ? 'Manage settings' : 'Bot not in this server'}</div></div>
       </div>
     `);
     if (g.bot_present) card.onclick = () => { window.location.href = '/dashboard/' + g.id; };
@@ -2301,7 +2420,7 @@ function buildGradientEditor(me, label, subnote, existingColors, existingBg, sav
   const addBtn = el(`<button type="button" class="add-stop-btn">+ Add a 3rd color</button>`);
 
   // ---- live mini card preview, synced to the real logged-in user ----
-  const avatarHtml = me.avatar ? `<img src="${me.avatar}">` : '';
+  const avatarHtml = me.avatar ? `<img src="${escHtml(me.avatar)}">` : '';
   const miniCard = el(`
     <div class="mini-id-card">
       <div class="mc-corner tl"></div>
@@ -2309,7 +2428,7 @@ function buildGradientEditor(me, label, subnote, existingColors, existingBg, sav
       <div class="mc-body">
         <div class="mc-avatar">${avatarHtml}</div>
         <div class="mc-info">
-          <div class="mc-name">${(me.username || 'YOU').toUpperCase()}</div>
+          <div class="mc-name">${escHtml((me.username || 'YOU').toUpperCase())}</div>
           <div class="mc-tag"><span class="mc-dot"></span>${isPremium ? 'Premium Member' : 'Preview'}</div>
           <div class="mc-bar">${Array.from({length: 15}, (_, i) => `<i class="${i < 8 ? 'on' : ''}"></i>`).join('')}</div>
           <div class="mc-sub">LIVE PREVIEW &middot; ${label.toUpperCase()}</div>
@@ -2542,7 +2661,7 @@ async function renderGuildEditor(guildId, me) {
   }
 
   // ---------------- Level & XP ----------------
-  const roleOptions = (selectedId) => roles.map(r => `<option value="${r.id}" ${selectedId === r.id ? 'selected' : ''}>@${r.name}</option>`).join('');
+  const roleOptions = (selectedId) => roles.map(r => `<option value="${r.id}" ${selectedId === r.id ? 'selected' : ''}>@${escHtml(r.name)}</option>`).join('');
 
   const lvlCard = makePanelPage('leveling', '<svg viewBox="0 0 24 24" fill="none" stroke="#f5a623" stroke-width="1.6"><path d="M4 20V10M12 20V4M20 20v-7"/></svg>', 'Level &amp; XP', 'XP gain, level-up announcements, difficulty', lvl.enabled, `
     <div class="field">
@@ -2553,7 +2672,7 @@ async function renderGuildEditor(guildId, me) {
       <label>Level-Up Announcement Channel</label>
       <select id="lvlChannel">
         <option value="">— None (announce in the channel it happened) —</option>
-        ${channels.map(c => `<option value="${c.id}" ${lvl.channel_id === c.id ? 'selected' : ''}>#${c.name}</option>`).join('')}
+        ${channels.map(c => `<option value="${c.id}" ${lvl.channel_id === c.id ? 'selected' : ''}>#${escHtml(c.name)}</option>`).join('')}
       </select>
     </div>
     <div class="field-row">
@@ -2566,7 +2685,7 @@ async function renderGuildEditor(guildId, me) {
     </div>
     <div class="field">
       <label>Level-Up Message</label>
-      <textarea id="lvlMessage" rows="3">${lvl.message}</textarea>
+      <textarea id="lvlMessage" rows="3">${escHtml(lvl.message)}</textarea>
       <div class="soon-note">Placeholders: <span class="mono">{mention}</span> <span class="mono">{user}</span> <span class="mono">{level}</span> <span class="mono">{server}</span> <span class="mono">{roles}</span> — <span class="mono">{roles}</span> is blank when no role reward was earned.</div>
     </div>
     <div class="save-row">
@@ -2603,7 +2722,7 @@ async function renderGuildEditor(guildId, me) {
     list.forEach(r => {
       const row = el(`
         <div style="display:flex;align-items:center;gap:10px;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;">
-          <span style="flex:1;font-size:13.5px;">@${r.name}</span>
+          <span style="flex:1;font-size:13.5px;">@${escHtml(r.name)}</span>
           <button data-rid="${r.id}" style="background:transparent;border:none;color:var(--muted-2);cursor:pointer;font-size:16px;">&times;</button>
         </div>
       `);
@@ -2695,7 +2814,7 @@ async function renderGuildEditor(guildId, me) {
       <label>Alert Log Channel</label>
       <select id="anLogChannel">
         <option value="">— None —</option>
-        ${channels.map(c => `<option value="${c.id}" ${an.log_channel === c.id ? 'selected' : ''}>#${c.name}</option>`).join('')}
+        ${channels.map(c => `<option value="${c.id}" ${an.log_channel === c.id ? 'selected' : ''}>#${escHtml(c.name)}</option>`).join('')}
       </select>
     </div>
     <div class="field">
@@ -2729,7 +2848,7 @@ async function renderGuildEditor(guildId, me) {
       const row = el(`
         <div style="display:flex;align-items:center;gap:10px;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;">
           ${u.avatar ? `<img src="${u.avatar}" style="width:24px;height:24px;border-radius:50%;">` : `<div style="width:24px;height:24px;border-radius:50%;background:var(--surface);"></div>`}
-          <span style="flex:1;font-size:13.5px;">${u.name}</span>
+          <span style="flex:1;font-size:13.5px;">${escHtml(u.name)}</span>
           <button data-uid="${u.id}" style="background:transparent;border:none;color:var(--muted-2);cursor:pointer;font-size:16px;">&times;</button>
         </div>
       `);
@@ -2782,14 +2901,14 @@ async function renderGuildEditor(guildId, me) {
       <label>Honeypot / Trap Channel</label>
       <select id="asTrapChannel">
         <option value="">— None —</option>
-        ${channels.map(c => `<option value="${c.id}" ${as_.trap_channel === c.id ? 'selected' : ''}>#${c.name}</option>`).join('')}
+        ${channels.map(c => `<option value="${c.id}" ${as_.trap_channel === c.id ? 'selected' : ''}>#${escHtml(c.name)}</option>`).join('')}
       </select>
     </div>
     <div class="field">
       <label>Alert Log Channel</label>
       <select id="asLogChannel">
         <option value="">— None —</option>
-        ${channels.map(c => `<option value="${c.id}" ${as_.log_channel === c.id ? 'selected' : ''}>#${c.name}</option>`).join('')}
+        ${channels.map(c => `<option value="${c.id}" ${as_.log_channel === c.id ? 'selected' : ''}>#${escHtml(c.name)}</option>`).join('')}
       </select>
     </div>
     <div class="field">
@@ -2835,7 +2954,7 @@ async function renderGuildEditor(guildId, me) {
       const row = el(`
         <div style="display:flex;align-items:center;gap:10px;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;">
           ${u.avatar ? `<img src="${u.avatar}" style="width:24px;height:24px;border-radius:50%;">` : `<div style="width:24px;height:24px;border-radius:50%;background:var(--surface);"></div>`}
-          <span style="flex:1;font-size:13.5px;">${u.name}</span>
+          <span style="flex:1;font-size:13.5px;">${escHtml(u.name)}</span>
           <button data-id="${u.id}" style="background:transparent;border:none;color:var(--muted-2);cursor:pointer;font-size:16px;">&times;</button>
         </div>
       `);
@@ -2856,7 +2975,7 @@ async function renderGuildEditor(guildId, me) {
       const row = el(`
         <div style="display:flex;align-items:center;gap:10px;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:8px 12px;">
           <div style="width:10px;height:10px;border-radius:50%;background:${r.color};"></div>
-          <span style="flex:1;font-size:13.5px;">${r.name}</span>
+          <span style="flex:1;font-size:13.5px;">${escHtml(r.name)}</span>
           <button data-id="${r.id}" style="background:transparent;border:none;color:var(--muted-2);cursor:pointer;font-size:16px;">&times;</button>
         </div>
       `);
@@ -2922,8 +3041,8 @@ async function renderGuildEditor(guildId, me) {
   };
 
   // ---------------- Ticket System ----------------
-  const catOptions = (selectedId) => categories.map(c => `<option value="${c.id}" ${selectedId === c.id ? 'selected' : ''}>${c.name}</option>`).join('');
-  const chOptions = (selectedId) => channels.map(c => `<option value="${c.id}" ${selectedId === c.id ? 'selected' : ''}>#${c.name}</option>`).join('');
+  const catOptions = (selectedId) => categories.map(c => `<option value="${c.id}" ${selectedId === c.id ? 'selected' : ''}>${escHtml(c.name)}</option>`).join('');
+  const chOptions = (selectedId) => channels.map(c => `<option value="${c.id}" ${selectedId === c.id ? 'selected' : ''}>#${escHtml(c.name)}</option>`).join('');
   const BUTTON_STYLE_OPTS = [['danger','Red'],['primary','Blurple'],['secondary','Gray'],['success','Green']];
   const BUTTON_STYLE_COLORS = { danger:'#da373c', primary:'#5865f2', secondary:'#4e5058', success:'#248046' };
   const styleOptions = (sel) => BUTTON_STYLE_OPTS.map(([v,l]) => `<option value="${v}" ${sel === v ? 'selected' : ''}>${l}</option>`).join('');
@@ -2933,11 +3052,11 @@ async function renderGuildEditor(guildId, me) {
     return `
       <div class="field">
         <label>Panel Title</label>
-        <input type="text" class="${cls}Title" value="${p.title}">
+        <input type="text" class="${cls}Title" value="${escHtml(p.title)}">
       </div>
       <div class="field">
         <label>Panel Description</label>
-        <textarea class="${cls}Desc" rows="2">${p.description}</textarea>
+        <textarea class="${cls}Desc" rows="2">${escHtml(p.description)}</textarea>
       </div>
       <div class="field">
         <label>Welcome Message (sent inside a new ticket)</label>
@@ -3217,11 +3336,11 @@ async function renderGuildEditor(guildId, me) {
     return `
       <div class="field">
         <label>Title (optional)</label>
-        <input type="text" class="${cls}Title" maxlength="256" value="${c.title}">
+        <input type="text" class="${cls}Title" maxlength="256" value="${escHtml(c.title)}">
       </div>
       <div class="field">
         <label>Description</label>
-        <textarea class="${cls}Desc" rows="3">${c.description}</textarea>
+        <textarea class="${cls}Desc" rows="3">${escHtml(c.description)}</textarea>
       </div>
       <div class="field-row">
         <div class="field"><label>Thumbnail URL</label>
@@ -3274,10 +3393,10 @@ async function renderGuildEditor(guildId, me) {
 
   function componentButtonPreviewHtml(btn) {
     if (btn.kind === 'link') {
-      return `<span style="display:inline-flex;align-items:center;gap:5px;padding:7px 12px;border-radius:5px;font-size:12px;font-weight:600;border:1px solid var(--line-2);color:var(--ink);">${btn.emoji ? btn.emoji + ' ' : ''}${btn.label} &#8599;</span>`;
+      return `<span style="display:inline-flex;align-items:center;gap:5px;padding:7px 12px;border-radius:5px;font-size:12px;font-weight:600;border:1px solid var(--line-2);color:var(--ink);">${btn.emoji ? escHtml(btn.emoji) + ' ' : ''}${escHtml(btn.label)} &#8599;</span>`;
     }
     const bg = RESPONSE_STYLE_COLORS[btn.style] || RESPONSE_STYLE_COLORS.secondary;
-    return `<span style="display:inline-flex;align-items:center;gap:5px;padding:7px 12px;border-radius:5px;font-size:12px;font-weight:600;color:#fff;background:${bg};">${btn.emoji ? btn.emoji + ' ' : ''}${btn.label}</span>`;
+    return `<span style="display:inline-flex;align-items:center;gap:5px;padding:7px 12px;border-radius:5px;font-size:12px;font-weight:600;color:#fff;background:${bg};">${btn.emoji ? escHtml(btn.emoji) + ' ' : ''}${escHtml(btn.label)}</span>`;
   }
 
   function wireComponentPreview(scope, cls, f, getButtons) {
@@ -3309,7 +3428,7 @@ async function renderGuildEditor(guildId, me) {
   function buttonManagerHtml(cls, buttons, maxButtons) {
     const rows = buttons.map(b => `
       <div style="display:flex;align-items:center;gap:10px;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:9px 12px;">
-        <span style="flex:1;font-size:12.5px;">${b.description}</span>
+        <span style="flex:1;font-size:12.5px;">${escHtml(b.description)}</span>
         <button class="btnRemove" data-idx="${b.index}" style="background:transparent;border:none;color:var(--muted-2);cursor:pointer;font-size:16px;">&times;</button>
       </div>
     `).join('');
@@ -4264,6 +4383,180 @@ async function renderGuildEditor(guildId, me) {
   showSystem(hashItem ? hashKey : 'overview', { initial: true });
 }
 
+// ---------------- Orders: "My orders" (buyers) and the admin review queue ----------------
+async function jsonCall(path, method, body) {
+  const res = await api(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+  let data = {}; try { data = await res.json(); } catch (e) {}
+  return { ok: res.ok, status: res.status, data };
+}
+
+function timeAgo(iso) {
+  const t = Date.parse(iso); if (!t) return '';
+  const m = Math.floor((Date.now() - t) / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return m + ' min ago';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + (h === 1 ? ' hour ago' : ' hours ago');
+  const d = Math.floor(h / 24);
+  return d + (d === 1 ? ' day ago' : ' days ago');
+}
+
+function orderStatus(o, admin) {
+  if (o.status === 'fulfilled') return { label: admin ? 'Approved' : 'Approved', cls: 'on' };
+  if (o.status === 'cancelled') return { label: admin ? 'Rejected' : 'Not approved', cls: 'off' };
+  return { label: admin ? 'Pending' : 'Waiting for verification', cls: 'warn' };
+}
+
+function orderHeader(o, admin) {
+  const st = orderStatus(o, admin);
+  return `
+    <div class="oc-top">
+      <div class="oc-title">${escHtml(PRODUCT_LABELS[o.product] || o.product)} · ${escHtml(o.plan_label)}</div>
+      <span class="status-badge ${st.cls}">${st.label}</span>
+    </div>
+    <div class="oc-meta"><span class="mono">#${escHtml(o.id)}</span><span>$${escHtml(o.price)}</span><span>${escHtml(timeAgo(o.created_at))}</span></div>`;
+}
+
+function buyerOrderCard(o) {
+  let note = 'We’re checking your payment proof. You’ll get a DM from VALLENT EXS as soon as it’s done.';
+  if (o.status === 'fulfilled') note = o.product === 'badge' && !o.activated ? 'Payment verified. The team will set up your badge shortly.' : 'Activated on your account.';
+  if (o.status === 'cancelled') note = 'This order wasn’t approved.' + (o.reason ? ' Reason: ' + o.reason : '') + ' Questions? Mention the order ID in the support server.';
+  return el(`<div class="oc oc-single"><div class="oc-main">${orderHeader(o, false)}<div class="oc-note">${escHtml(note)}</div></div></div>`);
+}
+
+async function renderMyOrders(me) {
+  app.innerHTML = '';
+  app.appendChild(el(`<a class="back-link" href="/dashboard">&larr; Back to dashboard</a>`));
+  const wrap = el(`<div class="orders-wrap"><h1 class="page-title">My orders</h1><p class="page-sub">Everything you’ve bought from the website, and where each order stands.</p><div id="ocList"></div></div>`);
+  app.appendChild(wrap);
+  const list = wrap.querySelector('#ocList');
+  const r = await jsonCall('/api/orders', 'GET');
+  if (!r.ok) { list.appendChild(el(`<div class="panel">Couldn’t load your orders. Try again in a moment.</div>`)); return; }
+  if (!r.data.orders.length) {
+    list.appendChild(el(`<div class="panel orders-empty"><h2>No orders yet</h2><p>When you buy Premium, No-Prefix or a custom badge, it shows up here.</p><a class="btn btn-primary" href="https://vallentexs.web.id/pricing.html">See pricing</a></div>`));
+    return;
+  }
+  r.data.orders.forEach(o => list.appendChild(buyerOrderCard(o)));
+}
+
+function adminOrderCard(o, onChange) {
+  const canActivate = o.product === 'premium' || o.product === 'noprefix';
+  const pending = o.status === 'pending';
+  let decided = '';
+  if (o.status === 'fulfilled') decided = (o.activated ? 'Approved and activated automatically' : 'Approved (activate manually)') + (o.decided_at ? ' · ' + timeAgo(o.decided_at) : '');
+  if (o.status === 'cancelled') decided = 'Rejected' + (o.decided_at ? ' · ' + timeAgo(o.decided_at) : '') + (o.reason ? ' — ' + o.reason : '');
+  const card = el(`
+    <div class="oc">
+      <div class="oc-main">
+        ${orderHeader(o, true)}
+        <div class="oc-buyer"><span class="oc-buyer-name">${escHtml(o.username)}</span><span class="mono oc-uid">${escHtml(o.uid)}</span><button type="button" class="co-copy" data-copy="${escHtml(o.uid)}">Copy ID</button></div>
+        ${decided ? `<div class="oc-note">${escHtml(decided)}</div>` : ''}
+        ${pending ? `
+          <div class="oc-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-act="approve">${canActivate ? 'Approve & activate' : 'Approve'}</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-act="reject">Reject</button>
+          </div>
+          ${canActivate ? '' : `<div class="oc-note">Custom badges are set up by hand — approve after you’ve checked the payment, then create the badge yourself.</div>`}
+          <div class="oc-reject" hidden>
+            <input type="text" maxlength="200" placeholder="Reason (optional, sent to the buyer)">
+            <div class="oc-reject-row"><button type="button" class="btn btn-danger btn-sm" data-act="reject-confirm">Reject order</button><button type="button" class="btn btn-ghost btn-sm" data-act="reject-cancel">Cancel</button></div>
+          </div>` : ''}
+        <div class="save-status oc-status"></div>
+      </div>
+      <div class="oc-side">${o.has_proof
+        ? `<button type="button" class="oc-proof" aria-label="Enlarge payment proof"><img loading="lazy" alt="Payment proof" src="/api/admin/orders/${encodeURIComponent(o.id)}/proof"></button>`
+        : `<div class="oc-noproof">${pending ? 'No proof on file' : 'Proof deleted'}</div>`}</div>
+    </div>`);
+  const status = card.querySelector('.oc-status');
+  const say = (text, ok) => { status.textContent = text; status.className = 'save-status oc-status' + (ok === true ? ' ok' : (ok === false ? ' err' : '')); };
+  const proofBtn = card.querySelector('.oc-proof');
+  if (proofBtn) proofBtn.onclick = () => openLightbox(proofBtn.querySelector('img').src, 'proof');
+  const copyBtn = card.querySelector('.co-copy');
+  if (copyBtn) copyBtn.onclick = () => copyText(o.uid, copyBtn);
+
+  async function decide(decision, extra) {
+    card.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    say('Working…');
+    const r = await jsonCall(`/api/admin/orders/${encodeURIComponent(o.id)}/decision`, 'POST', Object.assign({ decision }, extra));
+    if (r.ok) { onChange(r.data.order, r.data.note); return; }
+    card.querySelectorAll('button').forEach(b => { b.disabled = false; });
+    if (r.data.order) { onChange(r.data.order, r.data.error); return; }   // someone else already decided it
+    say(r.data.error || 'Something went wrong — try again.', false);
+  }
+  const approve = card.querySelector('[data-act="approve"]');
+  if (approve) {
+    const label = approve.textContent;
+    approve.onclick = () => {
+      if (approve.dataset.armed) { decide('approve', { activate: canActivate }); return; }
+      approve.dataset.armed = '1'; approve.textContent = canActivate ? 'Confirm: grant access' : 'Confirm approve';
+      setTimeout(() => { if (approve.isConnected && approve.dataset.armed) { delete approve.dataset.armed; approve.textContent = label; } }, 4000);
+    };
+    const reject = card.querySelector('[data-act="reject"]'), box = card.querySelector('.oc-reject');
+    reject.onclick = () => { box.hidden = false; reject.hidden = true; box.querySelector('input').focus(); };
+    card.querySelector('[data-act="reject-cancel"]').onclick = () => { box.hidden = true; reject.hidden = false; };
+    card.querySelector('[data-act="reject-confirm"]').onclick = () => decide('reject', { reason: box.querySelector('input').value });
+  }
+  return card;
+}
+
+async function renderAdminOrders(me) {
+  app.innerHTML = '';
+  app.appendChild(el(`<a class="back-link" href="/dashboard">&larr; Back to dashboard</a>`));
+  if (!me.is_admin) { app.appendChild(el(`<div class="panel"><h2>No access</h2><p style="color:var(--muted);margin-top:8px;">This page is only for the bot owner and Moonkeepers.</p></div>`)); return; }
+  const wrap = el(`
+    <div class="orders-wrap">
+      <div class="orders-toolbar"><div><h1 class="page-title">Orders</h1><p class="page-sub" style="margin-bottom:20px;">Check the payment proof, then approve or reject. Premium and No-Prefix activate automatically and the buyer gets a DM.</p></div></div>
+      <div class="oc-toast" id="ocToast" hidden></div>
+      <div class="tix-tabs" id="ocTabs">
+        <button class="tix-tab active" data-f="pending" type="button">Pending <span class="oc-count" data-c="pending"></span></button>
+        <button class="tix-tab" data-f="fulfilled" type="button">Approved</button>
+        <button class="tix-tab" data-f="cancelled" type="button">Rejected</button>
+        <button class="tix-tab" data-f="all" type="button">All</button>
+        <button class="btn btn-ghost btn-sm oc-refresh" id="ocRefresh" type="button">Refresh</button>
+      </div>
+      <div id="ocList"></div>
+    </div>`);
+  app.appendChild(wrap);
+  let orders = [], filter = 'pending', toastTimer = null;
+  const list = wrap.querySelector('#ocList');
+  const toastEl = wrap.querySelector('#ocToast');
+  function toast(text, ok) {
+    toastEl.textContent = text; toastEl.className = 'oc-toast' + (ok ? '' : ' err'); toastEl.hidden = false;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { toastEl.hidden = true; }, 6000);
+  }
+  function paint() {
+    const pendingN = orders.filter(o => o.status === 'pending').length;
+    const badge = wrap.querySelector('[data-c="pending"]'); badge.textContent = pendingN ? pendingN : ''; badge.hidden = !pendingN;
+    list.innerHTML = '';
+    const shown = orders.filter(o => filter === 'all' || o.status === filter);
+    if (!shown.length) {
+      list.appendChild(el(`<div class="panel orders-empty"><h2>${filter === 'pending' ? 'Nothing waiting' : 'Nothing here yet'}</h2><p>${filter === 'pending' ? 'New orders show up here and in your DMs.' : 'Orders with this status will appear here.'}</p></div>`));
+      return;
+    }
+    shown.forEach(o => {
+      const card = adminOrderCard(o, (updated, note) => {
+        const i = orders.findIndex(x => x.id === updated.id); if (i >= 0) orders[i] = updated;
+        paint();
+        const verb = updated.status === 'fulfilled' ? 'approved' : (updated.status === 'cancelled' ? 'rejected' : 'updated');
+        toast(`Order #${updated.id} ${verb}. ${note || ''}`, !(note || '').toLowerCase().includes('already'));
+      });
+      card.setAttribute('data-oid', o.id);
+      list.appendChild(card);
+    });
+  }
+  async function load() {
+    const r = await jsonCall('/api/admin/orders', 'GET');
+    if (!r.ok) { list.innerHTML = ''; list.appendChild(el(`<div class="panel">Couldn’t load orders. Try again in a moment.</div>`)); return; }
+    orders = r.data.orders; paint();
+  }
+  wrap.querySelectorAll('#ocTabs .tix-tab').forEach(tab => { tab.onclick = () => {
+    wrap.querySelectorAll('#ocTabs .tix-tab').forEach(t => t.classList.toggle('active', t === tab));
+    filter = tab.getAttribute('data-f'); paint();
+  }; });
+  wrap.querySelector('#ocRefresh').onclick = load;
+  await load();
+}
+
 async function boot() {
   const meRes = await api('/api/me');
   const me = await meRes.json();
@@ -4273,6 +4566,10 @@ async function boot() {
   const parts = window.location.pathname.split('/').filter(Boolean);
   if (parts.length === 2 && parts[0] === 'dashboard' && parts[1] === 'checkout') {
     renderCheckout(me);
+  } else if (parts.length === 2 && parts[0] === 'dashboard' && parts[1] === 'orders') {
+    renderMyOrders(me);
+  } else if (parts.length === 2 && parts[0] === 'dashboard' && parts[1] === 'admin') {
+    renderAdminOrders(me);
   } else if (parts.length === 2 && parts[0] === 'dashboard') {
     renderGuildEditor(parts[1], me);
   } else {
