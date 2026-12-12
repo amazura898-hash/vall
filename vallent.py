@@ -2197,15 +2197,17 @@ async def start_vote_webhook_server():
                 save_config(cfg)
 
             # ── Social notifications (dashboard) ─────────────────────────
-            def _social_view(sub: dict) -> dict:
+            def _social_view(sub: dict, viewer_uid: Optional[int] = None) -> dict:
                 st = _social_state().get(_sub_key(sub), {})
                 data = st.get("data") or {}
                 checked = st.get("last_check")
+                enabled = bool(sub.get("enabled", True))
                 return {
                     "id": sub["id"], "platform": sub["platform"], "name": sub.get("name", sub["key"]),
                     "account_url": social_notify.account_url(sub["platform"], sub["key"]),
                     "channel_id": str(sub["channel_id"]), "role_id": str(sub["role_id"]) if sub.get("role_id") else None,
-                    "kinds": sub.get("kinds") or {}, "message": sub.get("message", ""), "enabled": bool(sub.get("enabled", True)),
+                    "kinds": sub.get("kinds") or {}, "message": sub.get("message", ""), "enabled": enabled,
+                    "added_by_me": bool(viewer_uid is not None and sub.get("added_by") == viewer_uid),
                     "status": {
                         "checked_at": datetime.datetime.fromtimestamp(checked, datetime.timezone.utc).isoformat() if checked else None,
                         "waiting": checked is None, "fails": st.get("fails", 0),
@@ -2214,10 +2216,29 @@ async def start_vote_webhook_server():
                     },
                 }
 
-            def _get_social(guild_id: int) -> dict:
-                return {"subs": [_social_view(s) for s in _social_subs(guild_id)],
-                        "limits": {"per_guild": SOCIAL_MAX_PER_GUILD, "tiktok": SOCIAL_MAX_TIKTOK},
-                        "youtube_api": bool(YOUTUBE_API_KEY)}
+            def _social_access(guild_id: int, uid: int) -> dict:
+                staff = bool(can_manage_access(uid))
+                allowed = _social_allowed(guild_id, uid)
+                used = sum(1 for g in cfg.get("guilds", {}).values() for x in g.get("social", []) if x.get("added_by") == uid)
+                here = len(_social_subs(guild_id))
+                reason = "ok"
+                if not allowed:
+                    reason = "premium"
+                elif here >= SOCIAL_MAX_PER_GUILD:
+                    reason = "guild_limit"
+                elif not staff and used >= SOCIAL_MAX_PER_USER:
+                    reason = "user_limit"
+                return {"can_add": reason == "ok", "reason": reason, "premium_required": SOCIAL_REQUIRES_PREMIUM,
+                        "staff": staff, "per_user_limit": SOCIAL_MAX_PER_USER, "per_user_used": used}
+
+            def _get_social(guild_id: int, uid: int) -> dict:
+                views = []
+                for sub in _social_subs(guild_id):
+                    v = _social_view(sub, uid)
+                    v["paused"] = bool(v["enabled"] and not _social_allowed(guild_id, sub.get("added_by")))
+                    views.append(v)
+                return {"subs": views, "limits": {"per_guild": SOCIAL_MAX_PER_GUILD, "tiktok": SOCIAL_MAX_TIKTOK},
+                        "youtube_api": bool(YOUTUBE_API_KEY), "access": _social_access(guild_id, uid)}
 
             def _social_check_target(guild_id: int, channel_id, role_id, message):
                 """Shared validation for add + update. Returns (error|None, channel, role)."""
@@ -2245,7 +2266,12 @@ async def start_vote_webhook_server():
                 k = {"video": bool((kinds or {}).get("video")), "live": bool((kinds or {}).get("live"))}
                 return k if (k["video"] or k["live"]) else None
 
-            async def _add_social(guild_id: int, data: dict):
+            async def _add_social(guild_id: int, data: dict, uid: int):
+                access = _social_access(guild_id, uid)
+                if access["reason"] == "premium":
+                    return "Social Notifications is a Premium feature. Get Premium to add accounts.", None, None
+                if access["reason"] == "user_limit":
+                    return f"You've already added {SOCIAL_MAX_PER_USER} accounts. Remove one first.", None, None
                 platform = str(data.get("platform", ""))
                 if platform not in ("youtube", "tiktok"):
                     return "Pick YouTube or TikTok.", None, None
@@ -2289,10 +2315,10 @@ async def start_vote_webhook_server():
                 import secrets as _sec
                 sub = {"id": _sec.token_hex(4), "platform": platform, "key": key, "name": name, "channel_id": channel.id,
                        "role_id": role.id if role else None, "kinds": kinds, "message": message, "enabled": True,
-                       "added_at": _utcnow().isoformat()}
+                       "added_by": uid, "added_at": _utcnow().isoformat()}
                 subs.append(sub)
                 save_config(cfg)
-                return None, _social_view(sub), warning
+                return None, _social_view(sub, uid), warning
 
             def _update_social(guild_id: int, sub_id: str, patch: dict) -> Optional[str]:
                 sub = next((s for s in _social_subs(guild_id) if s["id"] == sub_id), None)
@@ -3878,6 +3904,8 @@ async def end_giveaway(gw: dict):
 SOCIAL_MAX_PER_GUILD = 10
 SOCIAL_MAX_TIKTOK    = 5       # per server — TikTok checks are unofficial scraping, keep them modest
 SOCIAL_MAX_ACCOUNTS  = 300     # distinct accounts the whole bot will watch
+SOCIAL_REQUIRES_PREMIUM = True   # False = Social Notifications is free for everybody
+SOCIAL_MAX_PER_USER  = 10      # accounts one (non-staff) person can have added, across every server
 YOUTUBE_API_KEY      = os.environ.get("YOUTUBE_API_KEY", "").strip()
 _social_http: Optional[aiohttp.ClientSession] = None
 
@@ -3886,6 +3914,15 @@ def _social_session() -> aiohttp.ClientSession:
     if _social_http is None or _social_http.closed:
         _social_http = aiohttp.ClientSession(headers={"User-Agent": social_notify.USER_AGENT})
     return _social_http
+
+def _social_allowed(guild_id: int, uid) -> bool:
+    """The Premium gate. Owner/Moonkeepers always pass; so does anyone with Premium, and anyone acting in a
+    Premium server (the bot's existing user_has_premium rule). A subscription with no recorded sponsor
+    (uid=None) predates the gate and keeps working."""
+    if not SOCIAL_REQUIRES_PREMIUM or uid is None:
+        return True
+    uid = int(uid)
+    return bool(can_manage_access(uid) or user_has_premium(bot.get_guild(guild_id), discord.Object(id=uid)))
 
 def _social_subs(guild_id: int) -> list:
     return guild_cfg(cfg, guild_id).setdefault("social", [])
@@ -3922,12 +3959,12 @@ async def social_poll_once() -> None:
     for gid_str, g in cfg.get("guilds", {}).items():
         for sub in g.get("social", []):
             key = _sub_key(sub)
-            all_keys.add(key)
-            if sub.get("enabled", True):
+            if sub.get("enabled", True) and _social_allowed(int(gid_str), sub.get("added_by")):
+                all_keys.add(key)                       # paused / disabled subscriptions don't keep an account alive
                 groups.setdefault(key, {"platform": sub["platform"], "key": sub["key"], "subs": []})["subs"].append((int(gid_str), sub))
     stale = [k for k in state if k not in all_keys]
     for k in stale:
-        state.pop(k, None)                      # nobody tracks this account any more
+        state.pop(k, None)      # nobody actively tracks this account: forget it, so resuming later is a fresh silent baseline
     due = [(k, grp) for k, grp in groups.items() if state.get(k, {}).get("next_check", 0) <= now]
     if not due and not stale:
         return
