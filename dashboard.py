@@ -185,8 +185,8 @@ def build_dashboard_routes(
     add_warning: Callable[..., Awaitable[tuple]],
     remove_warning: Callable[[int, int, int, str], Optional[str]],
     clear_warnings: Callable[[int, int], None],
-    get_social: Callable[[int], dict],
-    add_social: Callable[[int, dict], Awaitable[tuple]],
+    get_social: Callable[[int, int], dict],
+    add_social: Callable[[int, dict, int], Awaitable[tuple]],
     update_social: Callable[[int, str, dict], Optional[str]],
     delete_social: Callable[[int, str], None],
     test_social: Callable[[int, str], Awaitable[Optional[str]]],
@@ -270,8 +270,9 @@ def build_dashboard_routes(
         add_warning(guild_id, uid, reason, by_uid) -> ASYNC (error|None, dm_sent); remove_warning(guild_id, uid,
         index_1_based, timestamp) -> error|None (the timestamp guards against removing the wrong entry);
         clear_warnings(guild_id, uid).
-      - get_social(guild_id) -> {"subs": [...], "limits": {...}, "youtube_api": bool}; add_social(guild_id, data) -> ASYNC
-        (error|None, sub_view|None, warning|None); update_social(guild_id, sub_id, patch) -> error|None;
+      - get_social(guild_id, viewer_uid) -> {"subs": [...], "limits": {...}, "youtube_api": bool, "access": {can_add, reason,
+        premium_required, staff, per_user_limit, per_user_used}}; add_social(guild_id, data, uid) -> ASYNC
+        (error|None, sub_view|None, warning|None) — the callback enforces the Premium gate; update_social(guild_id, sub_id, patch) -> error|None;
         delete_social(guild_id, sub_id); test_social(guild_id, sub_id) -> ASYNC error|None (posts a marked sample);
         check_social(guild_id, sub_id) -> ASYNC (error|None, report text) — read-only diagnostic.
       - (Overview and AutoMod need no callbacks: they read/act on Discord directly through get_bot().)
@@ -1647,18 +1648,20 @@ def build_dashboard_routes(
             return None, err
         if need_csrf and request.headers.get("X-Requested-With") != "vallent-dashboard":
             return None, web.json_response({"error": "bad_request"}, status=400)
-        return int(guild_id), None
+        return (int(guild_id), int(sess["uid"])), None
 
     async def api_get_social(request: web.Request) -> web.Response:
-        gid, err = _social_guard(request, need_csrf=False)
+        who, err = _social_guard(request, need_csrf=False)
         if err:
             return err
-        return web.json_response(get_social(gid))
+        gid, uid = who
+        return web.json_response(get_social(gid, uid))
 
     async def api_post_social(request: web.Request) -> web.Response:
-        gid, err = _social_guard(request)
+        who, err = _social_guard(request)
         if err:
             return err
+        gid, uid = who
         try:
             body = await request.json()
             if not isinstance(body, dict):
@@ -1667,17 +1670,18 @@ def build_dashboard_routes(
             return web.json_response({"error": "invalid_json"}, status=400)
         if _social_throttled((gid, "add"), 3):
             return web.json_response({"error": "Wait a few seconds before adding another account."}, status=429)
-        error, _view, warning = await add_social(gid, body)
+        error, _view, warning = await add_social(gid, body, uid)
         if error:
             return web.json_response({"error": error}, status=400)
-        out = get_social(gid)
+        out = get_social(gid, uid)
         out["warning"] = warning
         return web.json_response(out)
 
     async def api_patch_social(request: web.Request) -> web.Response:
-        gid, err = _social_guard(request)
+        who, err = _social_guard(request)
         if err:
             return err
+        gid, uid = who
         try:
             body = await request.json()
             if not isinstance(body, dict):
@@ -1688,19 +1692,21 @@ def build_dashboard_routes(
         error = update_social(gid, request.match_info["sub_id"], patch)
         if error:
             return web.json_response({"error": error}, status=400)
-        return web.json_response(get_social(gid))
+        return web.json_response(get_social(gid, uid))
 
     async def api_delete_social(request: web.Request) -> web.Response:
-        gid, err = _social_guard(request)
+        who, err = _social_guard(request)
         if err:
             return err
+        gid, uid = who
         delete_social(gid, request.match_info["sub_id"])
-        return web.json_response(get_social(gid))
+        return web.json_response(get_social(gid, uid))
 
     async def api_post_social_test(request: web.Request) -> web.Response:
-        gid, err = _social_guard(request)
+        who, err = _social_guard(request)
         if err:
             return err
+        gid, uid = who
         if _social_throttled((gid, request.match_info["sub_id"], "test"), 8):
             return web.json_response({"error": "Wait a few seconds before sending another test."}, status=429)
         error = await test_social(gid, request.match_info["sub_id"])
@@ -1709,9 +1715,10 @@ def build_dashboard_routes(
         return web.json_response({"ok": True})
 
     async def api_post_social_check(request: web.Request) -> web.Response:
-        gid, err = _social_guard(request)
+        who, err = _social_guard(request)
         if err:
             return err
+        gid, uid = who
         if _social_throttled((gid, request.match_info["sub_id"], "check"), 8):
             return web.json_response({"error": "Wait a few seconds before checking again."}, status=429)
         error, report = await check_social(gid, request.match_info["sub_id"])
@@ -2321,6 +2328,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .soc-report[hidden]{ display:none; }
   .soc-row .row-actions{ flex-wrap:wrap; justify-content:flex-end; max-width:290px; }
   @media (max-width:620px){ .soc-row .row-actions{ max-width:none; justify-content:flex-start; } }
+  .soc-upsell{ display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; margin-bottom:22px; padding:16px 18px; background:rgba(232,171,79,0.08); border:1px solid rgba(232,171,79,0.28); border-radius:12px; }
+  .soc-upsell-text{ flex:1 1 280px; min-width:0; }
+  .soc-upsell-title{ font-weight:600; font-size:15.5px; margin-bottom:4px; }
+  .soc-upsell-body{ font-size:13.5px; line-height:1.55; color:var(--muted); }
+  .soc-upsell-actions{ display:flex; gap:8px; flex-wrap:wrap; }
+  .inline-form[hidden]{ display:none; }
+  @media (max-width:620px){ .soc-upsell-actions{ width:100%; } .soc-upsell-actions .btn{ flex:1; } }
 </style>
 </head>
 <body>
@@ -4588,13 +4602,14 @@ async function renderGuildEditor(guildId, me) {
 
   // ---------------- Social Notifications (YouTube + TikTok) ----------------
   let socData = null;
-  if (socRes && socRes.ok) { const raw = await socRes.json(); socData = { subs: Array.isArray(raw.subs) ? raw.subs : [], limits: raw.limits || { per_guild: 10, tiktok: 5 }, youtube_api: !!raw.youtube_api }; }
+  if (socRes && socRes.ok) { const raw = await socRes.json(); socData = { subs: Array.isArray(raw.subs) ? raw.subs : [], limits: raw.limits || { per_guild: 10, tiktok: 5 }, youtube_api: !!raw.youtube_api, access: raw.access || { can_add: true, reason: 'ok', premium_required: false } }; }
   let socCard = null;
-  const socOn = () => !!(socData && socData.subs.some(s => s.enabled));
+  const socOn = () => !!(socData && socData.subs.some(s => s.enabled && !s.paused));
   if (socData) {
     ICON.notifications = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 9a6 6 0 1112 0c0 5 2 6.5 2 6.5H4S6 14 6 9z"/><path d="M10 19a2 2 0 004 0"/></svg>';
     socCard = makePanelPage('notifications', accent(ICON.notifications), 'Social Notifications', 'Get a message in Discord when a YouTube channel uploads or goes live, or a TikTok account goes live.', socOn(), `
       <div class="note-warn" id="socNote"></div>
+      <div id="socUpsell"></div>
       <div class="list-head" style="border-top:none;padding-top:0;margin-top:0;"><h3>Tracked accounts</h3><span class="soon-note" id="socCount"></span></div>
       <div class="row-list" id="socList"></div>
       <div class="inline-form" id="socForm">
@@ -4642,9 +4657,20 @@ async function renderGuildEditor(guildId, me) {
     function resetForm() {
       editingId = null; $('#socAccount').value = ''; $('#socAccount').disabled = false; $('#socPlatform').disabled = false; $('#socPlatform').value = 'youtube';
       $('#socChannel').value = ''; $('#socRole').value = ''; $('#socKindVideo').checked = true; $('#socKindLive').checked = true; $('#socMessage').value = '';
-      $('#socFormTitle').textContent = 'Add an account'; $('#socSave').textContent = 'Add account'; $('#socCancel').hidden = true; syncForm();
+      $('#socFormTitle').textContent = 'Add an account'; $('#socSave').textContent = 'Add account'; $('#socCancel').hidden = true; syncForm(); renderAccess();
     }
-    function refreshChrome() { setBadge(socCard, socOn()); setDot('notifications', socOn()); $('#socCount').textContent = `${socData.subs.length} of ${socData.limits.per_guild}`; }
+    function renderAccess() {
+      const a = socData.access, box = $('#socUpsell'); box.innerHTML = '';
+      $('#socForm').hidden = !(a.can_add || editingId);
+      if (a.can_add) return;
+      const msg = {
+        premium: ['Social Notifications is a Premium feature', 'Premium members can track up to ' + a.per_user_limit + ' YouTube and TikTok accounts and get a message in Discord the moment they upload or go live. Accounts you already have here keep working while their owner has Premium.'],
+        user_limit: ['You’ve reached your limit', `You’ve added ${a.per_user_used} of ${a.per_user_limit} accounts. Remove one to add another.`],
+        guild_limit: ['This server is full', `A server can track up to ${socData.limits.per_guild} accounts. Remove one to add another.`],
+      }[a.reason] || ['You can’t add accounts right now', 'Try again later.'];
+      box.appendChild(el(`<div class="soc-upsell"><div class="soc-upsell-text"><div class="soc-upsell-title">${escHtml(msg[0])}</div><div class="soc-upsell-body">${escHtml(msg[1])}</div></div>${a.reason === 'premium' ? '<div class="soc-upsell-actions"><a class="btn btn-gold" href="https://vallentexs.web.id/pricing.html">Get Premium</a><a class="btn btn-ghost" href="/dashboard/orders">My orders</a></div>' : ''}</div>`));
+    }
+    function refreshChrome() { setBadge(socCard, socOn()); setDot('notifications', socOn()); $('#socCount').textContent = `${socData.subs.length} of ${socData.limits.per_guild}`; renderAccess(); }
 
     function renderSocList() {
       const list = $('#socList'); list.innerHTML = '';
@@ -4653,14 +4679,15 @@ async function renderGuildEditor(guildId, me) {
       socData.subs.forEach(s => {
         const st = s.status || {};
         let statusHtml;
-        if (st.error) statusHtml = `<span class="soc-warn">${st.fails > 1 ? `Couldn’t check the last ${st.fails} times — ` : ''}${escHtml(st.error)}</span>`;
+        if (s.paused) statusHtml = `<span class="soc-warn">${s.added_by_me ? 'Paused — your Premium has ended. Renew it to resume; nothing is lost.' : 'Paused — the person who added this no longer has Premium. Renew Premium, or remove it and add it again with a Premium account.'}</span>`;
+        else if (st.error) statusHtml = `<span class="soc-warn">${st.fails > 1 ? `Couldn’t check the last ${st.fails} times — ` : ''}${escHtml(st.error)}</span>`;
         else if (st.waiting) statusHtml = 'Waiting for the first check…';
         else statusHtml = `Checked ${escHtml(timeAgo(st.checked_at))}`;
         const kinds = s.platform === 'tiktok' ? ['Live'] : [s.kinds.video ? 'Videos' : null, s.kinds.live ? 'Live' : null].filter(Boolean);
         const row = el(`
           <div class="row-item soc-row">
             <div class="row-main">
-              <div class="row-title"><span class="tag-chip ${s.platform === 'youtube' ? 'tag-chip-accent' : ''}">${s.platform === 'youtube' ? 'YouTube' : 'TikTok'}</span><a class="soc-name" href="${escHtml(s.account_url)}" target="_blank" rel="noopener noreferrer">${escHtml(s.name)}</a>${st.live ? '<span class="status-badge on">Live now</span>' : ''}</div>
+              <div class="row-title"><span class="tag-chip ${s.platform === 'youtube' ? 'tag-chip-accent' : ''}">${s.platform === 'youtube' ? 'YouTube' : 'TikTok'}</span><a class="soc-name" href="${escHtml(s.account_url)}" target="_blank" rel="noopener noreferrer">${escHtml(s.name)}</a>${s.paused ? '<span class="status-badge warn">Paused</span>' : (st.live ? '<span class="status-badge on">Live now</span>' : '')}</div>
               <div class="row-meta"><span class="tag-chip">${escHtml(chanName(s.channel_id))}</span>${s.role_id && roleName(s.role_id) ? `<span class="tag-chip">${escHtml(roleName(s.role_id))}</span>` : ''}${kinds.map(k => `<span class="tag-chip">${k}</span>`).join('')}</div>
               <div class="row-sub soc-status">${statusHtml}</div>
               <div class="soc-report" hidden></div>
@@ -4684,7 +4711,7 @@ async function renderGuildEditor(guildId, me) {
         q('edit').onclick = () => {
           editingId = s.id; $('#socPlatform').value = s.platform; $('#socPlatform').disabled = true; $('#socAccount').value = s.name; $('#socAccount').disabled = true; syncForm();
           $('#socChannel').value = s.channel_id; $('#socRole').value = s.role_id || ''; $('#socKindVideo').checked = !!s.kinds.video; $('#socKindLive').checked = !!s.kinds.live; $('#socMessage').value = s.message || '';
-          $('#socFormTitle').textContent = 'Edit ' + s.name; $('#socSave').textContent = 'Save changes'; $('#socCancel').hidden = false;
+          $('#socFormTitle').textContent = 'Edit ' + s.name; $('#socSave').textContent = 'Save changes'; $('#socCancel').hidden = false; $('#socForm').hidden = false;
           $('#socForm').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         };
         armedClick(q('delete'), async () => {
@@ -4694,7 +4721,7 @@ async function renderGuildEditor(guildId, me) {
         list.appendChild(row);
       });
     }
-    function normalizeSoc(raw) { return { subs: Array.isArray(raw.subs) ? raw.subs : [], limits: raw.limits || socData.limits, youtube_api: raw.youtube_api === undefined ? socData.youtube_api : !!raw.youtube_api }; }
+    function normalizeSoc(raw) { return { subs: Array.isArray(raw.subs) ? raw.subs : [], limits: raw.limits || socData.limits, youtube_api: raw.youtube_api === undefined ? socData.youtube_api : !!raw.youtube_api, access: raw.access || socData.access }; }
 
     $('#socPlatform').onchange = syncForm;
     $('#socCancel').onclick = resetForm;
@@ -4725,7 +4752,7 @@ async function renderGuildEditor(guildId, me) {
       wcData ? { key: 'welcome', name: 'Welcome & Goodbye', desc: 'Greet and farewell messages', on: wcOn() } : null,
       arData ? { key: 'autoresponse', name: 'Auto-Response', desc: arData.entries.length ? `${arData.entries.length} response${arData.entries.length > 1 ? 's' : ''}` : 'Keyword replies', on: arData.enabled && arData.entries.length > 0 } : null,
       amData ? { key: 'automod', name: 'AutoMod', desc: "Discord's built-in word and mention filters", on: amOn() } : null,
-      socData ? { key: 'notifications', name: 'Social Notifications', desc: socData.subs.length ? `${socData.subs.length} account${socData.subs.length > 1 ? 's' : ''} tracked` : 'YouTube and TikTok alerts', on: socOn() } : null,
+      socData ? { key: 'notifications', name: 'Social Notifications', desc: socData.subs.length ? `${socData.subs.length} account${socData.subs.length > 1 ? 's' : ''} tracked` : (socData.access.reason === 'premium' ? 'Premium feature' : 'YouTube and TikTok alerts'), on: socOn() } : null,
     ].filter(Boolean);
 
     const checks = [];
