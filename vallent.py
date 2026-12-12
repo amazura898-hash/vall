@@ -2222,20 +2222,23 @@ async def start_vote_webhook_server():
                 used = sum(1 for g in cfg.get("guilds", {}).values() for x in g.get("social", []) if x.get("added_by") == uid)
                 here = len(_social_subs(guild_id))
                 reason = "ok"
-                if not allowed:
-                    reason = "premium"
-                elif here >= SOCIAL_MAX_PER_GUILD:
+                if here >= SOCIAL_MAX_PER_GUILD:
                     reason = "guild_limit"
+                elif not allowed and here >= SOCIAL_FREE_PER_GUILD:
+                    reason = "premium"                      # the server's free account is already in use
                 elif not staff and used >= SOCIAL_MAX_PER_USER:
                     reason = "user_limit"
                 return {"can_add": reason == "ok", "reason": reason, "premium_required": SOCIAL_REQUIRES_PREMIUM,
-                        "staff": staff, "per_user_limit": SOCIAL_MAX_PER_USER, "per_user_used": used}
+                        "premium": bool(allowed), "staff": staff, "free_limit": SOCIAL_FREE_PER_GUILD,
+                        "free_used": min(here, SOCIAL_FREE_PER_GUILD),
+                        "per_user_limit": SOCIAL_MAX_PER_USER, "per_user_used": used}
 
             def _get_social(guild_id: int, uid: int) -> dict:
-                views = []
+                views, free_ids = [], _social_free_ids(guild_id)
                 for sub in _social_subs(guild_id):
                     v = _social_view(sub, uid)
-                    v["paused"] = bool(v["enabled"] and not _social_allowed(guild_id, sub.get("added_by")))
+                    v["paused"] = bool(v["enabled"] and not _social_sub_ok(guild_id, sub, free_ids))
+                    v["free_slot"] = bool(sub["id"] in free_ids and not _social_allowed(guild_id, sub.get("added_by")))
                     views.append(v)
                 return {"subs": views, "limits": {"per_guild": SOCIAL_MAX_PER_GUILD, "tiktok": SOCIAL_MAX_TIKTOK},
                         "youtube_api": bool(YOUTUBE_API_KEY), "access": _social_access(guild_id, uid)}
@@ -2269,7 +2272,8 @@ async def start_vote_webhook_server():
             async def _add_social(guild_id: int, data: dict, uid: int):
                 access = _social_access(guild_id, uid)
                 if access["reason"] == "premium":
-                    return "Social Notifications is a Premium feature. Get Premium to add accounts.", None, None
+                    return (f"Every server gets {SOCIAL_FREE_PER_GUILD} free account, and this one's is in use. "
+                            "Get Premium to add more."), None, None
                 if access["reason"] == "user_limit":
                     return f"You've already added {SOCIAL_MAX_PER_USER} accounts. Remove one first.", None, None
                 platform = str(data.get("platform", ""))
@@ -3905,6 +3909,7 @@ SOCIAL_MAX_PER_GUILD = 10
 SOCIAL_MAX_TIKTOK    = 5       # per server — TikTok checks are unofficial scraping, keep them modest
 SOCIAL_MAX_ACCOUNTS  = 300     # distinct accounts the whole bot will watch
 SOCIAL_REQUIRES_PREMIUM = True   # False = Social Notifications is free for everybody
+SOCIAL_FREE_PER_GUILD = 1      # accounts every server may track WITHOUT Premium (the oldest one in the server)
 SOCIAL_MAX_PER_USER  = 10      # accounts one (non-staff) person can have added, across every server
 YOUTUBE_API_KEY      = os.environ.get("YOUTUBE_API_KEY", "").strip()
 _social_http: Optional[aiohttp.ClientSession] = None
@@ -3923,6 +3928,17 @@ def _social_allowed(guild_id: int, uid) -> bool:
         return True
     uid = int(uid)
     return bool(can_manage_access(uid) or user_has_premium(bot.get_guild(guild_id), discord.Object(id=uid)))
+
+def _social_free_ids(guild_id: int) -> set:
+    """The free allowance: the oldest SOCIAL_FREE_PER_GUILD subscriptions in a server keep working without Premium."""
+    ordered = sorted(_social_subs(guild_id), key=lambda s: s.get("added_at", ""))
+    return {s["id"] for s in ordered[:SOCIAL_FREE_PER_GUILD]}
+
+def _social_sub_ok(guild_id: int, sub: dict, free_ids: Optional[set] = None) -> bool:
+    """May this subscription run? Yes if its sponsor passes the Premium gate, or it is within the server's free allowance."""
+    if _social_allowed(guild_id, sub.get("added_by")):
+        return True
+    return sub["id"] in (free_ids if free_ids is not None else _social_free_ids(guild_id))
 
 def _social_subs(guild_id: int) -> list:
     return guild_cfg(cfg, guild_id).setdefault("social", [])
@@ -3957,9 +3973,10 @@ async def social_poll_once() -> None:
     state = _social_state()
     groups, all_keys = {}, set()
     for gid_str, g in cfg.get("guilds", {}).items():
+        free_ids = _social_free_ids(int(gid_str)) if g.get("social") else set()
         for sub in g.get("social", []):
             key = _sub_key(sub)
-            if sub.get("enabled", True) and _social_allowed(int(gid_str), sub.get("added_by")):
+            if sub.get("enabled", True) and _social_sub_ok(int(gid_str), sub, free_ids):
                 all_keys.add(key)                       # paused / disabled subscriptions don't keep an account alive
                 groups.setdefault(key, {"platform": sub["platform"], "key": sub["key"], "subs": []})["subs"].append((int(gid_str), sub))
     stale = [k for k in state if k not in all_keys]
