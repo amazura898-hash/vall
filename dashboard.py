@@ -271,7 +271,7 @@ def build_dashboard_routes(
         index_1_based, timestamp) -> error|None (the timestamp guards against removing the wrong entry);
         clear_warnings(guild_id, uid).
       - get_social(guild_id, viewer_uid) -> {"subs": [...], "limits": {...}, "youtube_api": bool, "access": {can_add, reason,
-        premium_required, staff, per_user_limit, per_user_used}}; add_social(guild_id, data, uid) -> ASYNC
+        premium_required, premium, staff, free_limit, free_used, per_user_limit, per_user_used}}; add_social(guild_id, data, uid) -> ASYNC
         (error|None, sub_view|None, warning|None) — the callback enforces the Premium gate; update_social(guild_id, sub_id, patch) -> error|None;
         delete_social(guild_id, sub_id); test_social(guild_id, sub_id) -> ASYNC error|None (posts a marked sample);
         check_social(guild_id, sub_id) -> ASYNC (error|None, report text) — read-only diagnostic.
@@ -2335,6 +2335,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .soc-upsell-actions{ display:flex; gap:8px; flex-wrap:wrap; }
   .inline-form[hidden]{ display:none; }
   @media (max-width:620px){ .soc-upsell-actions{ width:100%; } .soc-upsell-actions .btn{ flex:1; } }
+  .soc-hint{ margin-bottom:18px; font-size:13.5px; color:var(--muted); }
+  .soc-hint a{ color:var(--gold); text-decoration:underline; text-underline-offset:3px; }
 </style>
 </head>
 <body>
@@ -4662,9 +4664,12 @@ async function renderGuildEditor(guildId, me) {
     function renderAccess() {
       const a = socData.access, box = $('#socUpsell'); box.innerHTML = '';
       $('#socForm').hidden = !(a.can_add || editingId);
-      if (a.can_add) return;
+      if (a.can_add) {
+        if (a.premium_required && !a.premium) box.appendChild(el(`<div class="soc-hint">Free: ${a.free_limit} account per server (${a.free_used} used). <a href="https://vallentexs.web.id/pricing.html">Premium</a> unlocks up to ${a.per_user_limit}.</div>`));
+        return;
+      }
       const msg = {
-        premium: ['Social Notifications is a Premium feature', 'Premium members can track up to ' + a.per_user_limit + ' YouTube and TikTok accounts and get a message in Discord the moment they upload or go live. Accounts you already have here keep working while their owner has Premium.'],
+        premium: ['Upgrade to add more accounts', `Every server gets ${a.free_limit} free account, and this server’s is in use. Premium members can track up to ${a.per_user_limit} YouTube and TikTok accounts. Accounts that are already set up keep working.`],
         user_limit: ['You’ve reached your limit', `You’ve added ${a.per_user_used} of ${a.per_user_limit} accounts. Remove one to add another.`],
         guild_limit: ['This server is full', `A server can track up to ${socData.limits.per_guild} accounts. Remove one to add another.`],
       }[a.reason] || ['You can’t add accounts right now', 'Try again later.'];
@@ -4679,7 +4684,7 @@ async function renderGuildEditor(guildId, me) {
       socData.subs.forEach(s => {
         const st = s.status || {};
         let statusHtml;
-        if (s.paused) statusHtml = `<span class="soc-warn">${s.added_by_me ? 'Paused — your Premium has ended. Renew it to resume; nothing is lost.' : 'Paused — the person who added this no longer has Premium. Renew Premium, or remove it and add it again with a Premium account.'}</span>`;
+        if (s.paused) statusHtml = `<span class="soc-warn">${s.added_by_me ? 'Paused — your Premium has ended. Renew it to resume; nothing is lost.' : 'Paused — the person who added this no longer has Premium, and each server keeps only its first account for free. Renew Premium, or remove it and add it again with a Premium account.'}</span>`;
         else if (st.error) statusHtml = `<span class="soc-warn">${st.fails > 1 ? `Couldn’t check the last ${st.fails} times — ` : ''}${escHtml(st.error)}</span>`;
         else if (st.waiting) statusHtml = 'Waiting for the first check…';
         else statusHtml = `Checked ${escHtml(timeAgo(st.checked_at))}`;
@@ -4687,7 +4692,7 @@ async function renderGuildEditor(guildId, me) {
         const row = el(`
           <div class="row-item soc-row">
             <div class="row-main">
-              <div class="row-title"><span class="tag-chip ${s.platform === 'youtube' ? 'tag-chip-accent' : ''}">${s.platform === 'youtube' ? 'YouTube' : 'TikTok'}</span><a class="soc-name" href="${escHtml(s.account_url)}" target="_blank" rel="noopener noreferrer">${escHtml(s.name)}</a>${s.paused ? '<span class="status-badge warn">Paused</span>' : (st.live ? '<span class="status-badge on">Live now</span>' : '')}</div>
+              <div class="row-title"><span class="tag-chip ${s.platform === 'youtube' ? 'tag-chip-accent' : ''}">${s.platform === 'youtube' ? 'YouTube' : 'TikTok'}</span><a class="soc-name" href="${escHtml(s.account_url)}" target="_blank" rel="noopener noreferrer">${escHtml(s.name)}</a>${s.paused ? '<span class="status-badge warn">Paused</span>' : (st.live ? '<span class="status-badge on">Live now</span>' : '')}${s.free_slot ? '<span class="tag-chip">Free slot</span>' : ''}</div>
               <div class="row-meta"><span class="tag-chip">${escHtml(chanName(s.channel_id))}</span>${s.role_id && roleName(s.role_id) ? `<span class="tag-chip">${escHtml(roleName(s.role_id))}</span>` : ''}${kinds.map(k => `<span class="tag-chip">${k}</span>`).join('')}</div>
               <div class="row-sub soc-status">${statusHtml}</div>
               <div class="soc-report" hidden></div>
@@ -4752,7 +4757,7 @@ async function renderGuildEditor(guildId, me) {
       wcData ? { key: 'welcome', name: 'Welcome & Goodbye', desc: 'Greet and farewell messages', on: wcOn() } : null,
       arData ? { key: 'autoresponse', name: 'Auto-Response', desc: arData.entries.length ? `${arData.entries.length} response${arData.entries.length > 1 ? 's' : ''}` : 'Keyword replies', on: arData.enabled && arData.entries.length > 0 } : null,
       amData ? { key: 'automod', name: 'AutoMod', desc: "Discord's built-in word and mention filters", on: amOn() } : null,
-      socData ? { key: 'notifications', name: 'Social Notifications', desc: socData.subs.length ? `${socData.subs.length} account${socData.subs.length > 1 ? 's' : ''} tracked` : (socData.access.reason === 'premium' ? 'Premium feature' : 'YouTube and TikTok alerts'), on: socOn() } : null,
+      socData ? { key: 'notifications', name: 'Social Notifications', desc: socData.subs.length ? `${socData.subs.length} account${socData.subs.length > 1 ? 's' : ''} tracked` : (socData.access.reason === 'premium' ? 'Premium to add more' : '1 free account per server'), on: socOn() } : null,
     ].filter(Boolean);
 
     const checks = [];
@@ -5127,4 +5132,4 @@ async function boot() {
 boot();
 </script>
 </body>
-</html>"""
+</html>"""a
