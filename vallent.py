@@ -74,6 +74,7 @@ import sticker_tools
 import anime_actions
 import announcements
 import maintenance_ui
+import social_notify
 import dataclasses
 from aiohttp import web as aiohttp_web
 
@@ -2195,6 +2196,150 @@ async def start_vote_webhook_server():
                 guild_cfg(cfg, guild_id).setdefault("warnings", {})[str(uid)] = []
                 save_config(cfg)
 
+            # ── Social notifications (dashboard) ─────────────────────────
+            def _social_view(sub: dict) -> dict:
+                st = _social_state().get(_sub_key(sub), {})
+                data = st.get("data") or {}
+                checked = st.get("last_check")
+                return {
+                    "id": sub["id"], "platform": sub["platform"], "name": sub.get("name", sub["key"]),
+                    "account_url": social_notify.account_url(sub["platform"], sub["key"]),
+                    "channel_id": str(sub["channel_id"]), "role_id": str(sub["role_id"]) if sub.get("role_id") else None,
+                    "kinds": sub.get("kinds") or {}, "message": sub.get("message", ""), "enabled": bool(sub.get("enabled", True)),
+                    "status": {
+                        "checked_at": datetime.datetime.fromtimestamp(checked, datetime.timezone.utc).isoformat() if checked else None,
+                        "waiting": checked is None, "fails": st.get("fails", 0),
+                        "error": st.get("last_error") or sub.get("last_error"),
+                        "live": bool(data.get("live")) if sub["platform"] == "tiktok" and data.get("init") else None,
+                    },
+                }
+
+            def _get_social(guild_id: int) -> dict:
+                return {"subs": [_social_view(s) for s in _social_subs(guild_id)],
+                        "limits": {"per_guild": SOCIAL_MAX_PER_GUILD, "tiktok": SOCIAL_MAX_TIKTOK},
+                        "youtube_api": bool(YOUTUBE_API_KEY)}
+
+            def _social_check_target(guild_id: int, channel_id, role_id, message):
+                """Shared validation for add + update. Returns (error|None, channel, role)."""
+                guild = bot.get_guild(guild_id)
+                if not guild:
+                    return "Server not found.", None, None
+                channel = guild.get_channel(int(channel_id)) if str(channel_id or "").isdigit() else None
+                if not isinstance(channel, discord.TextChannel):
+                    return "Pick a text channel for the notifications.", None, None
+                perms = channel.permissions_for(guild.me)
+                if not (perms.view_channel and perms.send_messages and perms.embed_links):
+                    return f"I need View Channel, Send Messages and Embed Links in #{channel.name}.", None, None
+                role = None
+                if role_id:
+                    role = guild.get_role(int(role_id)) if str(role_id).isdigit() else None
+                    if role is None or role.is_default():
+                        return "That role doesn't exist. Pick another or choose no ping.", None, None
+                if len(message or "") > social_notify.MAX_CUSTOM_MESSAGE:
+                    return f"The custom message can be at most {social_notify.MAX_CUSTOM_MESSAGE} characters.", None, None
+                return None, channel, role
+
+            def _social_kinds(platform: str, kinds) -> Optional[dict]:
+                if platform == "tiktok":
+                    return {"live": True}
+                k = {"video": bool((kinds or {}).get("video")), "live": bool((kinds or {}).get("live"))}
+                return k if (k["video"] or k["live"]) else None
+
+            async def _add_social(guild_id: int, data: dict):
+                platform = str(data.get("platform", ""))
+                if platform not in ("youtube", "tiktok"):
+                    return "Pick YouTube or TikTok.", None, None
+                subs = _social_subs(guild_id)
+                if len(subs) >= SOCIAL_MAX_PER_GUILD:
+                    return f"This server already tracks {SOCIAL_MAX_PER_GUILD} accounts — remove one first.", None, None
+                if platform == "tiktok" and sum(1 for s in subs if s["platform"] == "tiktok") >= SOCIAL_MAX_TIKTOK:
+                    return f"A server can track up to {SOCIAL_MAX_TIKTOK} TikTok accounts.", None, None
+                kinds = _social_kinds(platform, data.get("kinds"))
+                if kinds is None:
+                    return "Choose at least one thing to be notified about.", None, None
+                message = str(data.get("message") or "").strip()
+                err, channel, role = _social_check_target(guild_id, data.get("channel_id"), data.get("role_id"), message)
+                if err:
+                    return err, None, None
+                warning = None
+                if platform == "youtube":
+                    try:
+                        key, name = await social_notify.resolve_youtube_channel(_social_session(), str(data.get("account", "")))
+                    except social_notify.FetchError as exc:
+                        return str(exc), None, None
+                else:
+                    key = social_notify.normalize_tiktok_username(str(data.get("account", "")))
+                    if not key:
+                        return "Enter the TikTok username (letters, numbers, _ and . only).", None, None
+                    name = key
+                    try:
+                        room = await social_notify.fetch_tiktok(_social_session(), key)
+                    except social_notify.FetchError:
+                        room = None
+                    if room is None:
+                        warning = ("Added, but the bot couldn't confirm this TikTok account right now. TikTok may be "
+                                   "blocking checks — use Check to see what the bot gets.")
+                    elif room["nickname"]:
+                        name = room["nickname"]
+                if any(s["platform"] == platform and s["key"] == key for s in subs):
+                    return "You're already tracking that account here.", None, None
+                known = {_sub_key(s) for g in cfg.get("guilds", {}).values() for s in g.get("social", [])}
+                if f"{platform}:{key}" not in known and len(known) >= SOCIAL_MAX_ACCOUNTS:
+                    return "The bot is watching as many accounts as it can right now. Try again later.", None, None
+                import secrets as _sec
+                sub = {"id": _sec.token_hex(4), "platform": platform, "key": key, "name": name, "channel_id": channel.id,
+                       "role_id": role.id if role else None, "kinds": kinds, "message": message, "enabled": True,
+                       "added_at": _utcnow().isoformat()}
+                subs.append(sub)
+                save_config(cfg)
+                return None, _social_view(sub), warning
+
+            def _update_social(guild_id: int, sub_id: str, patch: dict) -> Optional[str]:
+                sub = next((s for s in _social_subs(guild_id) if s["id"] == sub_id), None)
+                if sub is None:
+                    return "That notification no longer exists."
+                new = {"channel_id": patch.get("channel_id", sub["channel_id"]),
+                       "role_id": patch.get("role_id", sub.get("role_id")),
+                       "message": str(patch.get("message", sub.get("message", ""))).strip()}
+                if "channel_id" in patch or "role_id" in patch or "message" in patch:
+                    err, _, _ = _social_check_target(guild_id, new["channel_id"], new["role_id"], new["message"])
+                    if err:
+                        return err
+                kinds = sub.get("kinds")
+                if "kinds" in patch:
+                    kinds = _social_kinds(sub["platform"], patch["kinds"])
+                    if kinds is None:
+                        return "Choose at least one thing to be notified about."
+                sub.update(channel_id=int(new["channel_id"]), role_id=int(new["role_id"]) if new["role_id"] else None,
+                           message=new["message"], kinds=kinds)
+                if "enabled" in patch:
+                    sub["enabled"] = bool(patch["enabled"])
+                save_config(cfg)
+                return None
+
+            def _delete_social(guild_id: int, sub_id: str) -> None:
+                subs = _social_subs(guild_id)
+                subs[:] = [s for s in subs if s["id"] != sub_id]
+                save_config(cfg)
+
+            async def _test_social(guild_id: int, sub_id: str) -> Optional[str]:
+                sub = next((s for s in _social_subs(guild_id) if s["id"] == sub_id), None)
+                if sub is None:
+                    return "That notification no longer exists."
+                kind = "video" if (sub.get("kinds") or {}).get("video") else "live"
+                return await _social_send(guild_id, sub, social_notify.sample_event(sub["platform"], kind, sub.get("name", sub["key"])), preview=True)
+
+            async def _check_social(guild_id: int, sub_id: str):
+                sub = next((s for s in _social_subs(guild_id) if s["id"] == sub_id), None)
+                if sub is None:
+                    return "That notification no longer exists.", None
+                try:
+                    if sub["platform"] == "youtube":
+                        return None, await social_notify.peek_youtube(_social_session(), sub["key"], YOUTUBE_API_KEY or None)
+                    return None, await social_notify.peek_tiktok(_social_session(), sub["key"])
+                except social_notify.FetchError as exc:
+                    return str(exc), None
+
             dashboard.build_dashboard_routes(
                 app,
                 client_id=str(bot.user.id),
@@ -2250,6 +2395,12 @@ async def start_vote_webhook_server():
                 add_warning=_add_warning,
                 remove_warning=_remove_warning,
                 clear_warnings=_clear_warnings,
+                get_social=_get_social,
+                add_social=_add_social,
+                update_social=_update_social,
+                delete_social=_delete_social,
+                test_social=_test_social,
+                check_social=_check_social,
             )
             print(f"[{BOT_NAME}] Web dashboard live at {DASHBOARD_REDIRECT_URI.rsplit('/auth/', 1)[0]}/dashboard")
         elif DASHBOARD_CLIENT_SECRET:
@@ -3721,6 +3872,111 @@ async def end_giveaway(gw: dict):
 # TASKS
 # ══════════════════════════════════════════════════════════════════
 
+# ══════════════════════════════════════════════════════════════════
+# SOCIAL NOTIFICATIONS  (YouTube uploads + live, TikTok live — see social_notify.py)
+# ══════════════════════════════════════════════════════════════════
+SOCIAL_MAX_PER_GUILD = 10
+SOCIAL_MAX_TIKTOK    = 5       # per server — TikTok checks are unofficial scraping, keep them modest
+SOCIAL_MAX_ACCOUNTS  = 300     # distinct accounts the whole bot will watch
+YOUTUBE_API_KEY      = os.environ.get("YOUTUBE_API_KEY", "").strip()
+_social_http: Optional[aiohttp.ClientSession] = None
+
+def _social_session() -> aiohttp.ClientSession:
+    global _social_http
+    if _social_http is None or _social_http.closed:
+        _social_http = aiohttp.ClientSession(headers={"User-Agent": social_notify.USER_AGENT})
+    return _social_http
+
+def _social_subs(guild_id: int) -> list:
+    return guild_cfg(cfg, guild_id).setdefault("social", [])
+
+def _social_state() -> dict:
+    return cfg.setdefault("social_state", {})
+
+def _sub_key(sub: dict) -> str:
+    return f"{sub['platform']}:{sub['key']}"
+
+async def _social_send(guild_id: int, sub: dict, event: dict, preview: bool = False) -> Optional[str]:
+    """Posts one notification. Returns a readable error, or None when it was sent."""
+    guild = bot.get_guild(guild_id)
+    channel = guild.get_channel(int(sub["channel_id"])) if guild else None
+    if not isinstance(channel, discord.TextChannel):
+        return "The notification channel no longer exists."
+    role = guild.get_role(int(sub["role_id"])) if sub.get("role_id") else None
+    content, embed = social_notify.build_message(sub, event, role.mention if role else "", preview=preview)
+    allowed = discord.AllowedMentions(roles=[role] if role else False, users=False, everyone=False)
+    try:
+        await channel.send(content=content, embed=embed, allowed_mentions=allowed)
+    except discord.Forbidden:
+        return f"I can't send messages in #{channel.name}."
+    except discord.HTTPException as exc:
+        return f"Discord rejected the message ({exc.status})."
+    return None
+
+async def social_poll_once() -> None:
+    """One pass: check every account that is due, announce what's new, remember what was seen."""
+    import random as _r
+    now = time.time()
+    state = _social_state()
+    groups, all_keys = {}, set()
+    for gid_str, g in cfg.get("guilds", {}).items():
+        for sub in g.get("social", []):
+            key = _sub_key(sub)
+            all_keys.add(key)
+            if sub.get("enabled", True):
+                groups.setdefault(key, {"platform": sub["platform"], "key": sub["key"], "subs": []})["subs"].append((int(gid_str), sub))
+    stale = [k for k in state if k not in all_keys]
+    for k in stale:
+        state.pop(k, None)                      # nobody tracks this account any more
+    due = [(k, grp) for k, grp in groups.items() if state.get(k, {}).get("next_check", 0) <= now]
+    if not due and not stale:
+        return
+    session = _social_session()
+    yt_slots, tiktok_lock = asyncio.Semaphore(4), asyncio.Lock()
+
+    async def run(key: str, grp: dict) -> None:
+        st = state.setdefault(key, {})
+        error = None
+        try:
+            if grp["platform"] == "youtube":
+                async with yt_slots:
+                    events, data, interval = await social_notify.check_youtube(
+                        session, grp["key"], st.get("data"), api_key=YOUTUBE_API_KEY or None)
+            else:
+                async with tiktok_lock:                              # one at a time, with a pause — gentler on TikTok
+                    events, data, interval = await social_notify.check_tiktok(session, grp["key"], st.get("data"))
+                    await asyncio.sleep(1.5)
+        except social_notify.FetchError as exc:
+            error = str(exc)
+        except Exception:
+            logging.exception("Social check crashed for %s", key)
+            error = "Unexpected error while checking"
+        st["last_check"] = now
+        if error:
+            st["fails"] = st.get("fails", 0) + 1
+            st["last_error"] = error
+            st["next_check"] = now + min(1800, 120 * 2 ** min(st["fails"] - 1, 4))   # back off, never hammer a blocked site
+            return
+        st.update(data=data, fails=0, last_error=None, next_check=now + interval + _r.uniform(0, 15))
+        for gid, sub in grp["subs"]:
+            for event in events:
+                if not (sub.get("kinds") or {}).get(event["kind"]):
+                    continue
+                problem = await _social_send(gid, sub, event)
+                sub["last_error"] = problem
+                if not problem:
+                    sub["last_sent"] = _utcnow().isoformat()
+
+    await asyncio.gather(*(run(k, grp) for k, grp in due), return_exceptions=True)
+    save_config(cfg)
+
+@tasks.loop(seconds=30)
+async def social_poll_task():
+    try:
+        await social_poll_once()
+    except Exception:
+        logging.exception("Social notification pass failed")
+
 @tasks.loop(minutes=10)
 async def premium_expiry_task():
     await check_premium_expiry()
@@ -3849,6 +4105,8 @@ async def on_ready():
         rotate_status.start()
     if not premium_expiry_task.is_running():
         premium_expiry_task.start()
+    if not social_poll_task.is_running():
+        social_poll_task.start()
     await start_vote_webhook_server()
     print(f"[{BOT_NAME}] Online — {len(bot.guilds)} guild(s).")
 
