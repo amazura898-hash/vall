@@ -191,6 +191,9 @@ def build_dashboard_routes(
     delete_social: Callable[[int, str], None],
     test_social: Callable[[int, str], Awaitable[Optional[str]]],
     check_social: Callable[[int, str], Awaitable[tuple]],
+    get_boost: Callable[[int], dict],
+    set_boost: Callable[[int, dict], Optional[str]],
+    send_boost_test: Callable[[int, int], Awaitable[Optional[str]]],
 ) -> None:
     """Registers every /auth, /dashboard, and /api route onto the shared
     aiohttp `app` (the same one the top.gg webhook runs on). Everything
@@ -275,6 +278,8 @@ def build_dashboard_routes(
         (error|None, sub_view|None, warning|None) — the callback enforces the Premium gate; update_social(guild_id, sub_id, patch) -> error|None;
         delete_social(guild_id, sub_id); test_social(guild_id, sub_id) -> ASYNC error|None (posts a marked sample);
         check_social(guild_id, sub_id) -> ASYNC (error|None, report text) — read-only diagnostic.
+      - get_boost(guild_id) -> {enabled, channel_id, title, emoji, description, defaults{}, stats{count,tier}};
+        set_boost(guild_id, partial dict) -> error|None; send_boost_test(guild_id, uid) -> ASYNC error|None.
       - (Overview and AutoMod need no callbacks: they read/act on Discord directly through get_bot().)
       - create_premium_order(uid, username, product, plan_id, plan_label, price, proof, proof_ext)
         -> order_id (str). Called once a logged-in user submits the checkout form on
@@ -1726,6 +1731,61 @@ def build_dashboard_routes(
             return web.json_response({"error": error}, status=400)
         return web.json_response({"report": report})
 
+    # ---------------- Boost notifications ----------------
+    _boost_test_last: dict = {}
+
+    async def api_get_boost(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        return web.json_response(get_boost(int(guild_id)))
+
+    async def api_patch_boost(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        _, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+        update = {}
+        for field in ("title", "emoji", "description"):
+            if field in body:
+                update[field] = str(body[field])
+        if "enabled" in body:
+            update["enabled"] = bool(body["enabled"])
+        if "channel_id" in body:
+            cid = body["channel_id"]
+            if cid and not str(cid).isdigit():
+                return web.json_response({"error": "invalid_channel"}, status=400)
+            update["channel_id"] = str(cid) if cid else None
+        error = set_boost(int(guild_id), update)
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response(get_boost(int(guild_id)))
+
+    async def api_post_boost_test(request: web.Request) -> web.Response:
+        guild_id = request.match_info["guild_id"]
+        sess, err = _require_guild_access(request, guild_id)
+        if err:
+            return err
+        if request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return web.json_response({"error": "bad_request"}, status=400)
+        now = time.time()
+        if now - _boost_test_last.get(guild_id, 0) < 8:
+            return web.json_response({"error": "Wait a few seconds before sending another preview."}, status=429)
+        _boost_test_last[guild_id] = now
+        error = await send_boost_test(int(guild_id), int(sess["uid"]))
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response({"ok": True})
+
     app.router.add_get("/auth/discord/login", handle_login)
     app.router.add_get("/auth/discord/callback", handle_callback)
     app.router.add_get("/auth/discord/logout", handle_logout)
@@ -1744,6 +1804,9 @@ def build_dashboard_routes(
     app.router.add_post("/api/guilds/{guild_id}/warnings/{uid}", api_post_warning)
     app.router.add_delete("/api/guilds/{guild_id}/warnings/{uid}", api_delete_warning)
     app.router.add_get("/api/guilds/{guild_id}/members/search", api_search_members)
+    app.router.add_get("/api/guilds/{guild_id}/boost", api_get_boost)
+    app.router.add_patch("/api/guilds/{guild_id}/boost", api_patch_boost)
+    app.router.add_post("/api/guilds/{guild_id}/boost/test", api_post_boost_test)
     app.router.add_get("/api/guilds/{guild_id}/social", api_get_social)
     app.router.add_post("/api/guilds/{guild_id}/social", api_post_social)
     app.router.add_patch("/api/guilds/{guild_id}/social/{sub_id}", api_patch_social)
@@ -2337,6 +2400,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   @media (max-width:620px){ .soc-upsell-actions{ width:100%; } .soc-upsell-actions .btn{ flex:1; } }
   .soc-hint{ margin-bottom:18px; font-size:13.5px; color:var(--muted); }
   .soc-hint a{ color:var(--gold); text-decoration:underline; text-underline-offset:3px; }
+  .wc-embed-footer{ margin-top:8px; font-size:11.5px; color:#949ba4; }
+  .wc-emoji{ width:1.15em; height:1.15em; vertical-align:-0.2em; }
 </style>
 </head>
 <body>
@@ -2856,7 +2921,7 @@ function setBadge(card, enabled) {
 
 async function renderGuildEditor(guildId, me) {
   app.innerHTML = '<div class="loading">Loading server settings…</div>';
-  const [lvlRes, chRes, rolesRes, catRes, anRes, asRes, tixRes, compRes, emojiRes, vfRes, ovRes, arRes, amRes, wcRes, modRes, socRes] = await Promise.all([
+  const [lvlRes, chRes, rolesRes, catRes, anRes, asRes, tixRes, compRes, emojiRes, vfRes, ovRes, arRes, amRes, wcRes, modRes, socRes, boostRes] = await Promise.all([
     api(`/api/guilds/${guildId}/leveling`),
     api(`/api/guilds/${guildId}/channels`),
     api(`/api/guilds/${guildId}/roles`),
@@ -2873,6 +2938,7 @@ async function renderGuildEditor(guildId, me) {
     api(`/api/guilds/${guildId}/welcome`),
     api(`/api/guilds/${guildId}/warnings`),
     api(`/api/guilds/${guildId}/social`),
+    api(`/api/guilds/${guildId}/boost`),
   ]);
   if (lvlRes.status === 403 || lvlRes.status === 404) {
     app.innerHTML = `<div class="loading">You don't have access to manage this server.</div>`;
@@ -4745,6 +4811,77 @@ async function renderGuildEditor(guildId, me) {
     syncNote(); syncForm(); renderSocList();
   }
 
+  // ---------------- Boost Notifications ----------------
+  let boostData = null;
+  if (boostRes && boostRes.ok) { const raw = await boostRes.json(); if (raw && raw.defaults) boostData = raw; }
+  let boostCard = null;
+  if (boostData) {
+    ICON.boost = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3l2.4 5.6L20 9.4l-4.2 3.9 1.2 5.7L12 16l-5 3 1.2-5.7L4 9.4l5.6-.8z"/></svg>';
+    boostCard = makePanelPage('boost', accent(ICON.boost), 'Boost Notifications', 'Thank members in a channel whenever they boost the server.', boostData.enabled, `
+      <div class="wc-layout">
+        <div class="wc-form">
+          <div class="toggle-row">
+            <div><div class="toggle-row-title">Boost notifications</div><div class="soon-note" style="margin:2px 0 0;">Sent once for every new boost.</div></div>
+            <label class="toggle"><input type="checkbox" id="bsEnabled" ${boostData.enabled ? 'checked' : ''}><span class="toggle-slider"></span></label>
+          </div>
+          <div class="field"><label for="bsChannel">Channel</label><select id="bsChannel">${chanOptions(boostData.channel_id, '— Choose a channel —')}</select></div>
+          <div class="field-row">
+            <div class="field"><label for="bsEmoji">Emoji</label><input type="text" id="bsEmoji" maxlength="80" placeholder="Default" value="${escHtml(boostData.emoji)}"></div>
+            <div class="field"><label for="bsTitle">Title</label><input type="text" id="bsTitle" maxlength="100" placeholder="${escHtml(boostData.defaults.title)}" value="${escHtml(boostData.title)}"></div>
+          </div>
+          <div class="field"><label for="bsDesc">Message</label>
+            <textarea id="bsDesc" rows="4" maxlength="1500" placeholder="${escHtml(boostData.defaults.description)}">${escHtml(boostData.description)}</textarea>
+            <div class="soon-note">Placeholders: <span class="mono">{mention}</span> <span class="mono">{user}</span> <span class="mono">{server}</span> <span class="mono">{count}</span> <span class="mono">{tier}</span>. Leave a field empty to use the default.</div></div>
+          <div class="save-row">
+            <button class="btn btn-primary" id="bsSave" type="button">Save changes</button>
+            <button class="btn btn-ghost" id="bsTest" type="button">Send preview</button>
+            <span class="save-status" id="bsStatus"></span>
+          </div>
+        </div>
+        <aside class="wc-preview-wrap">
+          <div class="wc-preview-label">Live preview</div>
+          <div class="wc-preview"><div class="wc-msg">
+            <div class="wc-avatar"></div>
+            <div class="wc-msg-body">
+              <div class="wc-msg-head"><b>VALLENT EXS</b><span class="wc-app">APP</span></div>
+              <div class="wc-embed" id="bsEmbed" style="border-left-color:#f47fff;">
+                <div class="wc-embed-main"><div class="wc-embed-title" id="bsPvTitle"></div><div class="wc-embed-desc" id="bsPvDesc"></div><div class="wc-embed-footer" id="bsPvFoot"></div></div>
+                <div class="wc-embed-thumb"></div>
+              </div>
+            </div>
+          </div></div>
+        </aside>
+      </div>`);
+    const $ = (sel) => boostCard.querySelector(sel);
+    attachEmojiPicker($('#bsEmoji'), guildEmojis);
+    const customEmojiRe = /^<(a?):[A-Za-z0-9_]{2,32}:([0-9]{15,25})>$/;
+    const emojiHtml = (tag) => { const m = customEmojiRe.exec((tag || '').trim()); return m ? `<img class="wc-emoji" alt="" src="https://cdn.discordapp.com/emojis/${m[2]}.${m[1] ? 'gif' : 'png'}?size=48">` : escHtml(tag || ''); };
+    const nextCount = (boostData.stats.count || 0) + 1;
+    const fillSample = (t) => t.split('{mention}').join('@' + me.username).split('{user}').join(me.username).split('{server}').join(guildMeta ? guildMeta.name : 'Your Server').split('{count}').join(String(nextCount)).split('{tier}').join(String(boostData.stats.tier || 0));
+    const bold = (text) => escHtml(text).split('**').map((part, i) => i % 2 ? `<b>${part}</b>` : part).join('');
+    function paint() {
+      const emoji = $('#bsEmoji').value.trim() || boostData.defaults.emoji;
+      const title = fillSample($('#bsTitle').value.trim() || boostData.defaults.title);
+      const desc = fillSample($('#bsDesc').value.trim() || boostData.defaults.description);
+      $('#bsPvTitle').innerHTML = `${emojiHtml(emoji)} ${escHtml(title)}`.trim();
+      $('#bsPvDesc').innerHTML = bold(desc);
+      $('#bsPvFoot').textContent = `${guildMeta ? guildMeta.name : 'Your Server'} • Boost #${nextCount}`;
+    }
+    ['input', 'change'].forEach(ev => boostCard.addEventListener(ev, paint)); paint();
+    $('#bsSave').onclick = async () => {
+      const st = $('#bsStatus'), btn = $('#bsSave'); btn.disabled = true; flash(st, 'Saving…');
+      const r = await sendJson(`/api/guilds/${guildId}/boost`, 'PATCH', { enabled: $('#bsEnabled').checked, channel_id: $('#bsChannel').value || null, emoji: $('#bsEmoji').value, title: $('#bsTitle').value, description: $('#bsDesc').value });
+      btn.disabled = false;
+      if (r.ok) { boostData = r.data; flash(st, 'Saved.', true); setBadge(boostCard, boostData.enabled); setDot('boost', boostData.enabled); }
+      else { $('#bsEnabled').checked = boostData.enabled; flash(st, r.data.error || 'Could not save — try again.', false); }
+    };
+    $('#bsTest').onclick = async () => {
+      const st = $('#bsStatus'); flash(st, 'Sending preview…');
+      const r = await sendJson(`/api/guilds/${guildId}/boost/test`, 'POST');
+      flash(st, r.ok ? 'Preview sent to the channel.' : (r.data.error || 'Could not send the preview.'), r.ok);
+    };
+  }
+
   // ---------------- Overview ----------------
   {
     const systems = [
@@ -4757,6 +4894,7 @@ async function renderGuildEditor(guildId, me) {
       wcData ? { key: 'welcome', name: 'Welcome & Goodbye', desc: 'Greet and farewell messages', on: wcOn() } : null,
       arData ? { key: 'autoresponse', name: 'Auto-Response', desc: arData.entries.length ? `${arData.entries.length} response${arData.entries.length > 1 ? 's' : ''}` : 'Keyword replies', on: arData.enabled && arData.entries.length > 0 } : null,
       amData ? { key: 'automod', name: 'AutoMod', desc: "Discord's built-in word and mention filters", on: amOn() } : null,
+      boostData ? { key: 'boost', name: 'Boost Notifications', desc: 'Thank members who boost', on: boostData.enabled } : null,
       socData ? { key: 'notifications', name: 'Social Notifications', desc: socData.subs.length ? `${socData.subs.length} account${socData.subs.length > 1 ? 's' : ''} tracked` : (socData.access.reason === 'premium' ? 'Premium to add more' : '1 free account per server'), on: socOn() } : null,
     ].filter(Boolean);
 
@@ -4819,6 +4957,7 @@ async function renderGuildEditor(guildId, me) {
   if (wcData) addSidebarItem('welcome', ICON.welcome, 'Welcome & Goodbye', wcOn() ? 'on' : 'off');
   if (arData) addSidebarItem('autoresponse', ICON.autoresponse, 'Auto-Response', (arData.enabled && arData.entries.length) ? 'on' : 'off');
   if (amData) addSidebarItem('automod', ICON.automod, 'AutoMod', amOn() ? 'on' : 'off');
+  if (boostData) addSidebarItem('boost', ICON.boost, 'Boost Notifications', boostData.enabled ? 'on' : 'off');
   if (socData) addSidebarItem('notifications', ICON.notifications, 'Social Notifications', socOn() ? 'on' : 'off');
   sidebarNav.appendChild(el(`<div class="sidebar-divider"></div>`));
   if (modData) addSidebarItem('moderation', ICON.moderation, 'Moderation', '');
