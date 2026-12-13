@@ -2370,6 +2370,84 @@ async def start_vote_webhook_server():
                 except social_notify.FetchError as exc:
                     return str(exc), None
 
+            # ── Boost notifications (dashboard) ──────────────────────────
+            _BOOST_EMOJI_RE = re.compile(r"^<a?:[A-Za-z0-9_]{2,32}:\d{15,25}>$")
+
+            def _get_boost(guild_id: int) -> dict:
+                bc = guild_cfg(cfg, guild_id).get("boost", {})
+                guild = bot.get_guild(guild_id)
+                return {
+                    "enabled": bool(bc.get("channel")) and bc.get("enabled") is not False,
+                    "channel_id": str(bc["channel"]) if bc.get("channel") else None,
+                    "title": bc.get("title", ""), "emoji": bc.get("emoji", ""), "description": bc.get("description", ""),
+                    "defaults": {"title": "New Server Boost!", "emoji": e(ICON_BOOST, "🎉"),
+                                 "description": "{mention} just boosted **{server}**! Thanks for the support 💜"},
+                    "stats": {"count": (guild.premium_subscription_count or 0) if guild else 0,
+                              "tier": guild.premium_tier if guild else 0},
+                }
+
+            def _set_boost(guild_id: int, update: dict) -> Optional[str]:
+                guild = bot.get_guild(guild_id)
+                if not guild:
+                    return "Server not found."
+                bc = guild_cfg(cfg, guild_id).setdefault("boost", {})
+                new = dict(bc)
+                if "channel_id" in update:
+                    if update["channel_id"]:
+                        ch = guild.get_channel(int(update["channel_id"])) if str(update["channel_id"]).isdigit() else None
+                        if ch is None or not hasattr(ch, "send"):
+                            return "Pick a channel I can post in."
+                        perms = ch.permissions_for(guild.me)
+                        if not (perms.view_channel and perms.send_messages and perms.embed_links):
+                            return f"I need View Channel, Send Messages and Embed Links in #{ch.name}."
+                        new["channel"] = ch.id
+                    else:
+                        new["channel"] = None
+                if "title" in update:
+                    title = str(update["title"]).strip()
+                    if len(title) > 100:
+                        return "The title can be at most 100 characters."
+                    new["title"] = title
+                if "description" in update:
+                    desc = str(update["description"]).strip()
+                    if len(desc) > 1500:
+                        return "The message can be at most 1500 characters."
+                    new["description"] = desc
+                if "emoji" in update:
+                    emoji = str(update["emoji"]).strip()
+                    if emoji and not (_BOOST_EMOJI_RE.match(emoji) or (len(emoji) <= 8 and not emoji.startswith((":", "<")))):
+                        return "That doesn't look like a valid emoji."
+                    new["emoji"] = emoji
+                if "enabled" in update:
+                    new["enabled"] = bool(update["enabled"])
+                if new.get("enabled", True) is not False and "enabled" in update and not new.get("channel"):
+                    return "Choose a channel before turning boost notifications on."
+                bc.clear()
+                bc.update(new)
+                save_config(cfg)
+                return None
+
+            async def _send_boost_test(guild_id: int, uid: int) -> Optional[str]:
+                guild = bot.get_guild(guild_id)
+                bc = guild_cfg(cfg, guild_id).get("boost", {})
+                channel = guild.get_channel(bc["channel"]) if guild and bc.get("channel") else None
+                if channel is None:
+                    return "Choose a channel and save first."
+                member = guild.get_member(uid)
+                if member is None:
+                    try:
+                        member = await guild.fetch_member(uid)
+                    except Exception:
+                        return "You need to be a member of this server to send a preview."
+                try:
+                    await channel.send(content="-# Preview sent from the dashboard",
+                                       embed=_boost_embed(guild, member, (guild.premium_subscription_count or 0) + 1, bc, preview=True))
+                except discord.Forbidden:
+                    return f"I can't send messages in #{channel.name}."
+                except discord.HTTPException as exc:
+                    return f"Discord rejected the message ({exc.status})."
+                return None
+
             dashboard.build_dashboard_routes(
                 app,
                 client_id=str(bot.user.id),
@@ -2431,6 +2509,9 @@ async def start_vote_webhook_server():
                 delete_social=_delete_social,
                 test_social=_test_social,
                 check_social=_check_social,
+                get_boost=_get_boost,
+                set_boost=_set_boost,
+                send_boost_test=_send_boost_test,
             )
             print(f"[{BOT_NAME}] Web dashboard live at {DASHBOARD_REDIRECT_URI.rsplit('/auth/', 1)[0]}/dashboard")
         elif DASHBOARD_CLIENT_SECRET:
@@ -4542,21 +4623,8 @@ _recent_boost_starts: dict = defaultdict(list)  # guild_id -> [(member_id, monot
 _last_attributed_booster: dict = {}  # guild_id -> (member_id, monotonic_ts) — see fallback below
 LAST_BOOSTER_FALLBACK_WINDOW = 600  # seconds (10 min)
 
-async def handle_new_boost(guild: discord.Guild, member: Optional[discord.Member], boost_number: int):
-    """Send a notification for ONE individual boost. Fires once per boost,
-    even if the same member contributes multiple boosts to the same server
-    (Discord only exposes a per-member 'started boosting' transition once —
-    guild.premium_subscription_count is the reliable signal that counts
-    every single boost, which is why detection is driven from there)."""
-    gc    = guild_cfg(cfg, guild.id)
-    bc    = gc.get("boost", {})
-    ch_id = bc.get("channel")
-    if not ch_id:
-        return
-    channel = guild.get_channel(ch_id)
-    if not channel:
-        return
-
+def _boost_embed(guild: discord.Guild, member: Optional[discord.Member], boost_number: int, bc: dict, preview: bool = False) -> discord.Embed:
+    """The server-boost notification card. Shared by the real notification and the dashboard preview."""
     mention_txt = member.mention if member else "Someone"
     name_txt    = member.display_name if member else "Someone"
     avatar_url  = member.display_avatar.url if member else guild.icon.url if guild.icon else None
@@ -4572,7 +4640,6 @@ async def handle_new_boost(guild: discord.Guild, member: Optional[discord.Member
     title = fill(bc.get("title") or "New Server Boost!")
     emoji_str = bc.get("emoji") or e(ICON_BOOST, "🎉")
     desc  = fill(bc.get("description") or "{mention} just boosted **{server}**! Thanks for the support 💜")
-
     embed = discord.Embed(
         title=f"{emoji_str} {title}".strip(),
         description=desc,
@@ -4581,9 +4648,25 @@ async def handle_new_boost(guild: discord.Guild, member: Optional[discord.Member
     )
     if avatar_url:
         embed.set_thumbnail(url=avatar_url)
-    embed.set_footer(text=f"{guild.name} • Boost #{boost_number}")
+    embed.set_footer(text=f"{guild.name} • " + ("Preview — this is what it'll look like" if preview else f"Boost #{boost_number}"))
+    return embed
+
+async def handle_new_boost(guild: discord.Guild, member: Optional[discord.Member], boost_number: int):
+    """Send a notification for ONE individual boost. Fires once per boost,
+    even if the same member contributes multiple boosts to the same server
+    (Discord only exposes a per-member 'started boosting' transition once —
+    guild.premium_subscription_count is the reliable signal that counts
+    every single boost, which is why detection is driven from there)."""
+    gc    = guild_cfg(cfg, guild.id)
+    bc    = gc.get("boost", {})
+    ch_id = bc.get("channel")
+    if not ch_id or bc.get("enabled") is False:     # "enabled" is set by the dashboard; older configs have no flag
+        return
+    channel = guild.get_channel(ch_id)
+    if not channel:
+        return
     try:
-        await channel.send(embed=embed)
+        await channel.send(embed=_boost_embed(guild, member, boost_number, bc))
     except Exception:
         pass
 
@@ -9285,6 +9368,7 @@ async def slash_boostconfig(
     gc = guild_cfg(cfg, i.guild.id)
     bc = gc.setdefault("boost", {})
     bc["channel"] = channel.id
+    bc["enabled"] = True
     if title       is not None: bc["title"]       = title
     if emoji       is not None: bc["emoji"]       = emoji
     if description is not None: bc["description"] = description
