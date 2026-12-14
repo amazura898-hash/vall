@@ -2448,6 +2448,74 @@ async def start_vote_webhook_server():
                     return f"Discord rejected the message ({exc.status})."
                 return None
 
+            # ── Giveaways (dashboard) ────────────────────────────────────
+            def _gw_person(guild, uid) -> dict:
+                m = guild.get_member(int(uid)) if guild else None
+                u = m or bot.get_user(int(uid))
+                return {"id": str(uid), "name": (m.display_name if m else (u.name if u else f"User {uid}"))}
+
+            def _gw_view(gw: dict, ended: bool) -> dict:
+                guild = bot.get_guild(gw["guild_id"])
+                ch = guild.get_channel(gw["channel_id"]) if guild else None
+                return {
+                    "id": str(gw["message_id"]), "prize": gw["prize"], "description": gw.get("description", ""),
+                    "channel_id": str(gw["channel_id"]), "channel_name": ch.name if ch else None,
+                    "winner_count": gw["winner_count"], "entries": len(set(gw.get("entries", []))),
+                    "ends_ts": gw["ends_ts"], "ended_ts": gw.get("ended_ts") if ended else None,
+                    "host": _gw_person(guild, gw["host_id"]),
+                    "required_role": str(gw["required_role"]) if gw.get("required_role") else None,
+                    "winner_role": str(gw["winner_role_id"]) if gw.get("winner_role_id") else None,
+                    "winners": [_gw_person(guild, w) for w in gw.get("winners", [])] if ended else [],
+                    "jump_url": f"https://discord.com/channels/{gw['guild_id']}/{gw['channel_id']}/{gw['message_id']}",
+                }
+
+            def _get_giveaways(guild_id: int) -> dict:
+                active = sorted((g for g in active_giveaways.values() if g.get("guild_id") == guild_id), key=lambda g: g["ends_ts"])
+                past = sorted((g for g in cfg.get("giveaway_history", {}).values() if g.get("guild_id") == guild_id),
+                              key=lambda g: g.get("ended_ts") or g.get("ends_ts", 0), reverse=True)
+                return {"active": [_gw_view(g, False) for g in active], "history": [_gw_view(g, True) for g in past[:20]],
+                        "limits": {"max_active": GIVEAWAY_MAX_ACTIVE, "max_winners": 20, "max_days": 7}}
+
+            async def _start_giveaway_dash(guild_id: int, uid: int, data: dict):
+                guild = bot.get_guild(guild_id)
+                if not guild:
+                    return "Server not found.", None
+                channel = guild.get_channel(int(data["channel_id"])) if str(data.get("channel_id") or "").isdigit() else None
+                if not isinstance(channel, (discord.TextChannel, discord.VoiceChannel, discord.StageChannel)):
+                    return "Pick a channel for the giveaway.", None
+                roles = []
+                for key in ("required_role_id", "winner_role_id"):
+                    rid = data.get(key)
+                    role = guild.get_role(int(rid)) if str(rid or "").isdigit() else None
+                    if rid and role is None:
+                        return "One of the roles you picked no longer exists.", None
+                    roles.append(role)
+                try:
+                    winners, dur = int(data["winner_count"]), int(data["duration_seconds"])
+                except (KeyError, TypeError, ValueError):
+                    return "Enter a valid number of winners and a duration.", None
+                gw, problem = await start_giveaway(guild, channel, uid, str(data.get("prize", "")), str(data.get("description", "")),
+                                                   winners, dur, roles[0], roles[1])
+                return problem, (_gw_view(gw, False) if gw else None)
+
+            async def _end_giveaway_dash(guild_id: int, message_id: str) -> Optional[str]:
+                gw = active_giveaways.get(int(message_id)) if str(message_id).isdigit() else None
+                if not gw or gw.get("guild_id") != guild_id:
+                    return "That giveaway isn't running any more."
+                await end_giveaway(gw)
+                return None
+
+            async def _reroll_giveaway_dash(guild_id: int, message_id: str, count: int):
+                gw = cfg.get("giveaway_history", {}).get(str(message_id))
+                if not gw or gw.get("guild_id") != guild_id:
+                    return "That giveaway isn't in the history.", None
+                guild = bot.get_guild(guild_id)
+                channel = guild.get_channel(gw["channel_id"]) if guild else None
+                if channel is None:
+                    return "The giveaway's channel no longer exists.", None
+                winners, problem = await reroll_giveaway(gw, count, channel)
+                return problem, ([_gw_person(guild, w) for w in winners] if winners else None)
+
             dashboard.build_dashboard_routes(
                 app,
                 client_id=str(bot.user.id),
@@ -2512,6 +2580,10 @@ async def start_vote_webhook_server():
                 get_boost=_get_boost,
                 set_boost=_set_boost,
                 send_boost_test=_send_boost_test,
+                get_giveaways=_get_giveaways,
+                start_giveaway=_start_giveaway_dash,
+                end_giveaway=_end_giveaway_dash,
+                reroll_giveaway=_reroll_giveaway_dash,
             )
             print(f"[{BOT_NAME}] Web dashboard live at {DASHBOARD_REDIRECT_URI.rsplit('/auth/', 1)[0]}/dashboard")
         elif DASHBOARD_CLIENT_SECRET:
@@ -3921,6 +3993,7 @@ async def end_giveaway(gw: dict):
     if gw.get("ended"):
         return
     gw["ended"] = True
+    gw["ended_ts"] = time.time()
     active_giveaways.pop(gw["message_id"], None)
     save_giveaways()
     save_giveaway_history(gw)
@@ -3978,6 +4051,90 @@ async def end_giveaway(gw: dict):
     )
     win_embed.set_footer(text=f"{BOT_NAME} Giveaway")
     await channel.send(content=winner_str, embed=win_embed)
+
+GIVEAWAY_MAX_ACTIVE = 10        # running giveaways per server
+# A winner role is handed to strangers by chance, so it must never carry moderation power —
+# otherwise anyone able to start a giveaway could win themselves an admin-ish role.
+_GW_DANGEROUS_PERMS = ("administrator", "manage_guild", "manage_roles", "manage_channels", "manage_webhooks",
+                       "kick_members", "ban_members", "moderate_members", "manage_messages", "mention_everyone")
+
+def _giveaway_role_error(guild: discord.Guild, role: discord.Role, *, winner: bool) -> Optional[str]:
+    if role.is_default():
+        return "@everyone can't be used for a giveaway role."
+    if not winner:
+        return None
+    if role.managed:
+        return f"“{role.name}” is managed by an integration and can't be given out."
+    if role >= guild.me.top_role:
+        return f"I can't give out “{role.name}” — it's above my highest role."
+    if any(getattr(role.permissions, perm, False) for perm in _GW_DANGEROUS_PERMS):
+        return f"“{role.name}” has moderation permissions, so it can't be given out as a prize role."
+    return None
+
+async def start_giveaway(guild: discord.Guild, channel, host_id: int, prize: str, description: str,
+                         winner_count: int, dur_secs: int, req_role: Optional[discord.Role] = None,
+                         win_role: Optional[discord.Role] = None):
+    """Create + post a giveaway. Shared by the `giveaway start` command and the dashboard. -> (gw | None, error | None)"""
+    prize, description = (prize or "").strip(), (description or "").strip()
+    if not prize or len(prize) > 200:
+        return None, "The prize must be 1–200 characters."
+    if len(description) > 1000:
+        return None, "The description can be at most 1000 characters."
+    if not 1 <= winner_count <= 20:
+        return None, "Winners must be between 1 and 20."
+    if not 60 <= dur_secs <= 7 * 86400:
+        return None, "Duration must be between 1 minute and 7 days."
+    if sum(1 for g in active_giveaways.values() if g.get("guild_id") == guild.id) >= GIVEAWAY_MAX_ACTIVE:
+        return None, f"This server already has {GIVEAWAY_MAX_ACTIVE} running giveaways — end one first."
+    for role, is_winner in ((req_role, False), (win_role, True)):
+        if role is not None:
+            problem = _giveaway_role_error(guild, role, winner=is_winner)
+            if problem:
+                return None, problem
+    perms = channel.permissions_for(guild.me)
+    if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        return None, f"I need View Channel, Send Messages and Embed Links in #{channel.name}."
+    ends_ts = discord.utils.utcnow().timestamp() + dur_secs
+    gw = {"prize": prize, "description": description, "winner_count": winner_count,
+          "host_id": host_id, "channel_id": channel.id, "guild_id": guild.id,
+          "ends_ts": ends_ts, "entries": [], "winners": [], "ended": False, "message_id": 0,
+          "required_role": req_role.id if req_role else None,
+          "winner_role_id": win_role.id if win_role else None}
+    try:
+        msg = await channel.send(embed=build_giveaway_embed(gw))
+    except discord.Forbidden:
+        return None, f"I can't send messages in #{channel.name}."
+    except discord.HTTPException as exc:
+        return None, f"Discord rejected the message ({exc.status})."
+    gw["message_id"] = msg.id
+    view = GiveawayView(msg.id)
+    try:
+        await msg.edit(view=view)
+    except Exception:
+        pass
+    bot.add_view(view)
+    active_giveaways[msg.id] = gw
+    save_giveaways()
+    schedule_giveaway_end(gw)
+    return gw, None
+
+async def reroll_giveaway(gw: dict, count: int, channel):
+    """Draw new winner(s) from an ended giveaway and announce them in `channel`. -> (winners | None, error | None)"""
+    entries = list(set(gw.get("entries", [])))
+    if not entries:
+        return None, "That giveaway had no entries."
+    winners = random.sample(entries, max(1, min(count, len(entries), 20)))
+    ws = " ".join(f"<@{w}>" for w in winners)
+    embed = discord.Embed(title=f"{e(ICON_WINNER, '🏆')} Giveaway Rerolled!".strip(), description=f"**{gw['prize']}**\n\nNew winner(s): {ws}",
+                          color=COLOR_SUCCESS, timestamp=discord.utils.utcnow())
+    embed.set_footer(text=BOT_NAME)
+    try:
+        await channel.send(content=ws, embed=embed)
+    except discord.Forbidden:
+        return None, f"I can't send messages in #{channel.name}."
+    except discord.HTTPException as exc:
+        return None, f"Discord rejected the message ({exc.status})."
+    return winners, None
 
 # ══════════════════════════════════════════════════════════════════
 # TASKS
@@ -5995,14 +6152,9 @@ async def pfx_giveaway(ctx, sub: str = "", *args):
         gw = cfg.get("giveaway_history", {}).get(str(mid))
         if not gw or gw.get("guild_id") != ctx.guild.id:
             return await ctx.send(embed=error_embed("No ended giveaway found with that message ID — `giveaway reroll` only works on giveaways that already finished."))
-        entries = list(set(gw.get("entries", [])))
-        if not entries: return await ctx.send(embed=error_embed("That giveaway had no entries."))
-        count   = max(1, min(count, len(entries)))
-        winners = random.sample(entries, count)
-        ws      = " ".join(f"<@{w}>" for w in winners)
-        embed   = discord.Embed(title=f"{e(ICON_WINNER, '🏆')} Giveaway Rerolled!".strip(), description=f"**{gw['prize']}**\n\nNew winner(s): {ws}", color=COLOR_SUCCESS, timestamp=discord.utils.utcnow())
-        embed.set_footer(text=BOT_NAME)
-        await ctx.send(content=ws, embed=embed)
+        _, problem = await reroll_giveaway(gw, count, ctx.channel)
+        if problem:
+            return await ctx.send(embed=error_embed(problem))
     elif sub == "start":
         if ctx.author.id != bot.owner_id and not ctx.author.guild_permissions.manage_guild:
             return await ctx.send(embed=error_embed("You don't have permission to use this command."))
@@ -6036,27 +6188,10 @@ async def pfx_giveaway(ctx, sub: str = "", *args):
         if not prize: return await ctx.send(embed=error_embed("Prize name can't be empty."))
         req_role = ctx.guild.get_role(req_role_id) if req_role_id else None
         win_role = ctx.guild.get_role(win_role_id) if win_role_id else None
-        ends_ts  = discord.utils.utcnow().timestamp() + dur_secs
-        gw = {"prize": prize, "description": "", "winner_count": winner_count,
-              "host_id": ctx.author.id, "channel_id": ctx.channel.id, "guild_id": ctx.guild.id,
-              "ends_ts": ends_ts, "entries": [], "winners": [], "ended": False, "message_id": 0,
-              "required_role": req_role.id if req_role else None,
-              "winner_role_id": win_role.id if win_role else None}
-        gw_embed = build_giveaway_embed(gw)
-        try:
-            msg = await ctx.channel.send(embed=gw_embed)
-        except discord.Forbidden:
-            return await ctx.send(embed=error_embed("The bot can't send messages in this channel."))
-        gw["message_id"] = msg.id
-        view = GiveawayView(msg.id)
-        try:
-            await msg.edit(view=view)
-        except Exception:
-            pass
-        bot.add_view(view)
-        active_giveaways[msg.id] = gw
-        save_giveaways()
-        schedule_giveaway_end(gw)
+        gw, problem = await start_giveaway(ctx.guild, ctx.channel, ctx.author.id, prize, "", winner_count, dur_secs, req_role, win_role)
+        if problem:
+            return await ctx.send(embed=error_embed(problem))
+        ends_ts = gw["ends_ts"]
         ends_dt = datetime.datetime.utcfromtimestamp(ends_ts).replace(tzinfo=datetime.timezone.utc)
         confirm = success_embed(f"Giveaway started!\n\nPrize: {prize}\nWinners: {winner_count}\nEnds: {discord.utils.format_dt(ends_dt,'R')}")
         if req_role: confirm.add_field(name="Required Role", value=req_role.mention, inline=True)
