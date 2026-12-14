@@ -194,6 +194,10 @@ def build_dashboard_routes(
     get_boost: Callable[[int], dict],
     set_boost: Callable[[int, dict], Optional[str]],
     send_boost_test: Callable[[int, int], Awaitable[Optional[str]]],
+    get_giveaways: Callable[[int], dict],
+    start_giveaway: Callable[[int, int, dict], Awaitable[tuple]],
+    end_giveaway: Callable[[int, str], Awaitable[Optional[str]]],
+    reroll_giveaway: Callable[[int, str, int], Awaitable[tuple]],
 ) -> None:
     """Registers every /auth, /dashboard, and /api route onto the shared
     aiohttp `app` (the same one the top.gg webhook runs on). Everything
@@ -280,6 +284,9 @@ def build_dashboard_routes(
         check_social(guild_id, sub_id) -> ASYNC (error|None, report text) — read-only diagnostic.
       - get_boost(guild_id) -> {enabled, channel_id, title, emoji, description, defaults{}, stats{count,tier}};
         set_boost(guild_id, partial dict) -> error|None; send_boost_test(guild_id, uid) -> ASYNC error|None.
+      - get_giveaways(guild_id) -> {"active": [...], "history": [...], "limits": {...}};
+        start_giveaway(guild_id, uid, data) -> ASYNC (error|None, view|None) — the callback owns ALL validation;
+        end_giveaway(guild_id, message_id) -> ASYNC error|None; reroll_giveaway(guild_id, message_id, count) -> ASYNC (error|None, winners|None).
       - (Overview and AutoMod need no callbacks: they read/act on Discord directly through get_bot().)
       - create_premium_order(uid, username, product, plan_id, plan_label, price, proof, proof_ext)
         -> order_id (str). Called once a logged-in user submits the checkout form on
@@ -1786,6 +1793,71 @@ def build_dashboard_routes(
             return web.json_response({"error": error}, status=400)
         return web.json_response({"ok": True})
 
+    # ---------------- Giveaways ----------------
+    _gw_last: dict = {}
+
+    def _gw_guard(request: web.Request, need_csrf: bool = True):
+        guild_id = request.match_info["guild_id"]
+        sess, err = _require_guild_access(request, guild_id)
+        if err:
+            return None, err
+        if need_csrf and request.headers.get("X-Requested-With") != "vallent-dashboard":
+            return None, web.json_response({"error": "bad_request"}, status=400)
+        return (int(guild_id), int(sess["uid"])), None
+
+    async def api_get_giveaways(request: web.Request) -> web.Response:
+        who, err = _gw_guard(request, need_csrf=False)
+        if err:
+            return err
+        return web.json_response(get_giveaways(who[0]))
+
+    async def api_post_giveaway(request: web.Request) -> web.Response:
+        who, err = _gw_guard(request)
+        if err:
+            return err
+        gid, uid = who
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+        now = time.time()
+        if now - _gw_last.get((gid, "start"), 0) < 3:
+            return web.json_response({"error": "Wait a few seconds before starting another giveaway."}, status=429)
+        _gw_last[(gid, "start")] = now
+        data = {k: body.get(k) for k in ("prize", "description", "channel_id", "winner_count", "duration_seconds", "required_role_id", "winner_role_id")}
+        error, _view = await start_giveaway(gid, uid, data)
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response(get_giveaways(gid))
+
+    async def api_post_giveaway_end(request: web.Request) -> web.Response:
+        who, err = _gw_guard(request)
+        if err:
+            return err
+        error = await end_giveaway(who[0], request.match_info["message_id"])
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response(get_giveaways(who[0]))
+
+    async def api_post_giveaway_reroll(request: web.Request) -> web.Response:
+        who, err = _gw_guard(request)
+        if err:
+            return err
+        gid = who[0]
+        try:
+            count = int((await request.json()).get("count", 1))
+        except Exception:
+            return web.json_response({"error": "invalid_request"}, status=400)
+        if time.time() - _gw_last.get((gid, "reroll"), 0) < 3:
+            return web.json_response({"error": "Wait a few seconds before rerolling again."}, status=429)
+        _gw_last[(gid, "reroll")] = time.time()
+        error, winners = await reroll_giveaway(gid, request.match_info["message_id"], max(1, min(count, 20)))
+        if error:
+            return web.json_response({"error": error}, status=400)
+        return web.json_response({"winners": winners})
+
     app.router.add_get("/auth/discord/login", handle_login)
     app.router.add_get("/auth/discord/callback", handle_callback)
     app.router.add_get("/auth/discord/logout", handle_logout)
@@ -1804,6 +1876,10 @@ def build_dashboard_routes(
     app.router.add_post("/api/guilds/{guild_id}/warnings/{uid}", api_post_warning)
     app.router.add_delete("/api/guilds/{guild_id}/warnings/{uid}", api_delete_warning)
     app.router.add_get("/api/guilds/{guild_id}/members/search", api_search_members)
+    app.router.add_get("/api/guilds/{guild_id}/giveaways", api_get_giveaways)
+    app.router.add_post("/api/guilds/{guild_id}/giveaways", api_post_giveaway)
+    app.router.add_post("/api/guilds/{guild_id}/giveaways/{message_id}/end", api_post_giveaway_end)
+    app.router.add_post("/api/guilds/{guild_id}/giveaways/{message_id}/reroll", api_post_giveaway_reroll)
     app.router.add_get("/api/guilds/{guild_id}/boost", api_get_boost)
     app.router.add_patch("/api/guilds/{guild_id}/boost", api_patch_boost)
     app.router.add_post("/api/guilds/{guild_id}/boost/test", api_post_boost_test)
@@ -2402,6 +2478,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .soc-hint a{ color:var(--gold); text-decoration:underline; text-underline-offset:3px; }
   .wc-embed-footer{ margin-top:8px; font-size:11.5px; color:#949ba4; }
   .wc-emoji{ width:1.15em; height:1.15em; vertical-align:-0.2em; }
+  .gw-count{ width:64px; background:var(--void); border:1px solid var(--line-2); border-radius:8px; padding:6px 8px; color:var(--ink); font-family:var(--font-ui); font-size:13.5px; outline:none; }
+  .gw-count:focus{ border-color:var(--crimson); box-shadow:0 0 0 3px var(--accent-soft); }
+  .gw-row .row-actions{ flex-wrap:wrap; justify-content:flex-end; }
 </style>
 </head>
 <body>
@@ -2921,7 +3000,7 @@ function setBadge(card, enabled) {
 
 async function renderGuildEditor(guildId, me) {
   app.innerHTML = '<div class="loading">Loading server settings…</div>';
-  const [lvlRes, chRes, rolesRes, catRes, anRes, asRes, tixRes, compRes, emojiRes, vfRes, ovRes, arRes, amRes, wcRes, modRes, socRes, boostRes] = await Promise.all([
+  const [lvlRes, chRes, rolesRes, catRes, anRes, asRes, tixRes, compRes, emojiRes, vfRes, ovRes, arRes, amRes, wcRes, modRes, socRes, boostRes, gwRes] = await Promise.all([
     api(`/api/guilds/${guildId}/leveling`),
     api(`/api/guilds/${guildId}/channels`),
     api(`/api/guilds/${guildId}/roles`),
@@ -2939,6 +3018,7 @@ async function renderGuildEditor(guildId, me) {
     api(`/api/guilds/${guildId}/warnings`),
     api(`/api/guilds/${guildId}/social`),
     api(`/api/guilds/${guildId}/boost`),
+    api(`/api/guilds/${guildId}/giveaways`),
   ]);
   if (lvlRes.status === 403 || lvlRes.status === 404) {
     app.innerHTML = `<div class="loading">You don't have access to manage this server.</div>`;
@@ -4882,6 +4962,120 @@ async function renderGuildEditor(guildId, me) {
     };
   }
 
+  // ---------------- Giveaways ----------------
+  let gwData = null;
+  const normGw = (raw) => ({ active: Array.isArray(raw.active) ? raw.active : [], history: Array.isArray(raw.history) ? raw.history : [], limits: raw.limits || { max_active: 10, max_winners: 20, max_days: 7 } });
+  if (gwRes && gwRes.ok) { gwData = normGw(await gwRes.json()); }
+  let gwCard = null;
+  if (gwData) {
+    ICON.giveaways = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3.5" y="9" width="17" height="4" rx="1"/><path d="M5 13v7h14v-7M12 9v11"/><path d="M12 9c-2.5 0-4-1-4-2.5S9 4 10 4c1.4 0 2 2.5 2 5zm0 0c2.5 0 4-1 4-2.5S15 4 14 4c-1.4 0-2 2.5-2 5z"/></svg>';
+    gwCard = makePanelPage('giveaways', accent(ICON.giveaways), 'Giveaways', 'Start giveaways without typing commands, and end or reroll them from here.', gwData.active.length > 0, `
+      <div class="inline-form" style="border-top:none;padding-top:0;">
+        <h3>Start a giveaway</h3>
+        <div class="field"><label for="gwPrize">Prize</label><input type="text" id="gwPrize" maxlength="200" placeholder="e.g. 1 month of Nitro"></div>
+        <div class="field"><label for="gwDesc">Details (optional)</label><textarea id="gwDesc" rows="2" maxlength="1000" placeholder="Rules, how to claim, anything members should know"></textarea></div>
+        <div class="field-row">
+          <div class="field"><label for="gwChannel">Post in</label><select id="gwChannel">${chanOptions('', '— Choose a channel —')}</select></div>
+          <div class="field"><label for="gwWinners">Winners</label><input type="number" id="gwWinners" min="1" max="${gwData.limits.max_winners}" value="1"></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label for="gwDur">Runs for</label><input type="number" id="gwDur" min="1" value="24"></div>
+          <div class="field"><label for="gwUnit">Unit</label><select id="gwUnit"><option value="60">minutes</option><option value="3600" selected>hours</option><option value="86400">days</option></select></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label for="gwReq">Only members with role (optional)</label><select id="gwReq"><option value="">— Everyone can enter —</option>${roles.map(r => `<option value="${escHtml(r.id)}">@${escHtml(r.name)}</option>`).join('')}</select></div>
+          <div class="field"><label for="gwWin">Give winners a role (optional)</label><select id="gwWin"><option value="">— No role —</option>${roles.filter(r => !r.managed).map(r => `<option value="${escHtml(r.id)}">@${escHtml(r.name)}</option>`).join('')}</select></div>
+        </div>
+        <div class="save-row" style="margin-top:6px;"><button class="btn btn-primary" id="gwStart" type="button">Start giveaway</button><span class="save-status" id="gwStatus"></span></div>
+      </div>
+      <div class="list-head"><h3>Running</h3><span class="soon-note" id="gwActiveCount"></span></div>
+      <div class="row-list" id="gwActive"></div>
+      <div class="list-head"><h3>Past giveaways</h3><button type="button" class="btn btn-ghost btn-sm" id="gwRefresh">Refresh</button></div>
+      <div class="row-list" id="gwHistory"></div>`);
+    const $ = (sel) => gwCard.querySelector(sel);
+    const base = `/api/guilds/${guildId}/giveaways`;
+    const chanLabel = (g) => g.channel_name ? '#' + g.channel_name : 'unknown channel';
+    const roleChip = (id, label) => { const r = roles.find(x => String(x.id) === String(id)); return id ? `<span class="tag-chip">${escHtml(label)}: ${escHtml(r ? '@' + r.name : 'deleted role')}</span>` : ''; };
+    const remaining = (ts) => {
+      const s = Math.max(0, Math.floor(ts - Date.now() / 1000));
+      if (s < 60) return 'less than a minute';
+      const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+      return d ? `${d} d ${h} h` : (h ? `${h} h ${m} m` : `${m} m`);
+    };
+    const when = (ts) => new Date(ts * 1000).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    const refreshChrome = () => { setBadge(gwCard, gwData.active.length > 0); setDot('giveaways', gwData.active.length > 0); $('#gwActiveCount').textContent = `${gwData.active.length} of ${gwData.limits.max_active}`; };
+
+    function renderActive() {
+      const list = $('#gwActive'); list.innerHTML = ''; refreshChrome();
+      if (!gwData.active.length) { list.appendChild(el(`<div class="row-empty">No giveaways are running. Start one above.</div>`)); return; }
+      gwData.active.forEach(g => {
+        const row = el(`
+          <div class="row-item gw-row">
+            <div class="row-main">
+              <div class="row-title">${escHtml(g.prize)}</div>
+              <div class="row-meta"><span class="tag-chip">${escHtml(chanLabel(g))}</span><span class="tag-chip">${g.winner_count} winner${g.winner_count > 1 ? 's' : ''}</span><span class="tag-chip tag-chip-accent">${g.entries} entr${g.entries === 1 ? 'y' : 'ies'}</span>${roleChip(g.required_role, 'Needs')}${roleChip(g.winner_role, 'Prize role')}</div>
+              <div class="row-sub">Ends in <b class="gw-left" data-ends="${g.ends_ts}">${escHtml(remaining(g.ends_ts))}</b> · ${escHtml(when(g.ends_ts))} · hosted by ${escHtml(g.host.name)} · <a class="soc-name" href="${escHtml(g.jump_url)}" target="_blank" rel="noopener noreferrer">View message</a></div>
+              <div class="soc-report" hidden></div>
+            </div>
+            <div class="row-actions"><button type="button" class="btn btn-ghost btn-sm">End now</button></div>
+          </div>`);
+        armedClick(row.querySelector('button'), async () => {
+          const r = await sendJson(`${base}/${g.id}/end`, 'POST');
+          const rep = row.querySelector('.soc-report');
+          if (r.ok) { await reload(); } else { rep.hidden = false; rep.className = 'soc-report soc-warn'; rep.textContent = r.data.error || 'Could not end it.'; }
+        });
+        list.appendChild(row);
+      });
+    }
+    function renderHistory() {
+      const list = $('#gwHistory'); list.innerHTML = '';
+      if (!gwData.history.length) { list.appendChild(el(`<div class="row-empty">Finished giveaways show up here, so you can reroll a winner.</div>`)); return; }
+      gwData.history.forEach(g => {
+        const names = g.winners.length ? g.winners.map(w => escHtml(w.name)).join(', ') : 'No winners';
+        const row = el(`
+          <div class="row-item gw-row">
+            <div class="row-main">
+              <div class="row-title">${escHtml(g.prize)}</div>
+              <div class="row-meta"><span class="tag-chip">${escHtml(chanLabel(g))}</span><span class="tag-chip">${g.entries} entr${g.entries === 1 ? 'y' : 'ies'}</span></div>
+              <div class="row-sub">Winners: ${names} · ended ${escHtml(timeAgo(new Date((g.ended_ts || g.ends_ts) * 1000).toISOString()))}</div>
+              <div class="soc-report" hidden></div>
+            </div>
+            ${g.entries ? `<div class="row-actions"><input class="gw-count" type="number" min="1" max="${g.winner_count}" value="1" aria-label="How many winners to draw"><button type="button" class="btn btn-ghost btn-sm">Reroll</button></div>` : ''}
+          </div>`);
+        const btn = row.querySelector('button');
+        if (btn) armedClick(btn, async () => {
+          const n = Math.max(1, parseInt(row.querySelector('.gw-count').value, 10) || 1);
+          const r = await sendJson(`${base}/${g.id}/reroll`, 'POST', { count: n });
+          const rep = row.querySelector('.soc-report'); rep.hidden = false;
+          rep.className = 'soc-report' + (r.ok ? '' : ' soc-warn');
+          rep.textContent = r.ok ? `Rerolled in ${chanLabel(g)}: ${r.data.winners.map(w => w.name).join(', ')}` : (r.data.error || 'Could not reroll.');
+        });
+        list.appendChild(row);
+      });
+    }
+    async function reload() {
+      const r = await sendJson(base, 'GET');
+      if (r.ok) { gwData = normGw(r.data); renderActive(); renderHistory(); }
+    }
+    $('#gwRefresh').onclick = reload;
+    $('#gwStart').onclick = async () => {
+      const st = $('#gwStatus'), btn = $('#gwStart');
+      if (!$('#gwPrize').value.trim()) { flash(st, 'Enter the prize first.', false); return; }
+      if (!$('#gwChannel').value) { flash(st, 'Choose the channel to post in.', false); return; }
+      const secs = Math.floor((parseFloat($('#gwDur').value) || 0) * parseInt($('#gwUnit').value, 10));
+      if (secs < 60 || secs > gwData.limits.max_days * 86400) { flash(st, `Choose a duration between 1 minute and ${gwData.limits.max_days} days.`, false); return; }
+      btn.disabled = true; flash(st, 'Starting…');
+      const r = await sendJson(base, 'POST', { prize: $('#gwPrize').value, description: $('#gwDesc').value, channel_id: $('#gwChannel').value || null, winner_count: parseInt($('#gwWinners').value, 10) || 0, duration_seconds: secs, required_role_id: $('#gwReq').value || null, winner_role_id: $('#gwWin').value || null });
+      btn.disabled = false;
+      if (!r.ok) { flash(st, r.data.error || 'Could not start the giveaway.', false); return; }
+      $('#gwPrize').value = ''; $('#gwDesc').value = ''; flash(st, 'Giveaway started — it’s live in the channel.', true);
+      await reload();
+    };
+    renderActive(); renderHistory();
+    clearInterval(window.__gwTimer);
+    window.__gwTimer = setInterval(() => { document.querySelectorAll('.gw-left').forEach(n => { n.textContent = remaining(parseFloat(n.getAttribute('data-ends'))); }); }, 30000);
+  }
+
   // ---------------- Overview ----------------
   {
     const systems = [
@@ -4894,6 +5088,7 @@ async function renderGuildEditor(guildId, me) {
       wcData ? { key: 'welcome', name: 'Welcome & Goodbye', desc: 'Greet and farewell messages', on: wcOn() } : null,
       arData ? { key: 'autoresponse', name: 'Auto-Response', desc: arData.entries.length ? `${arData.entries.length} response${arData.entries.length > 1 ? 's' : ''}` : 'Keyword replies', on: arData.enabled && arData.entries.length > 0 } : null,
       amData ? { key: 'automod', name: 'AutoMod', desc: "Discord's built-in word and mention filters", on: amOn() } : null,
+      gwData ? { key: 'giveaways', name: 'Giveaways', desc: gwData.active.length ? `${gwData.active.length} running` : 'Start and manage giveaways', on: gwData.active.length > 0 } : null,
       boostData ? { key: 'boost', name: 'Boost Notifications', desc: 'Thank members who boost', on: boostData.enabled } : null,
       socData ? { key: 'notifications', name: 'Social Notifications', desc: socData.subs.length ? `${socData.subs.length} account${socData.subs.length > 1 ? 's' : ''} tracked` : (socData.access.reason === 'premium' ? 'Premium to add more' : '1 free account per server'), on: socOn() } : null,
     ].filter(Boolean);
@@ -4957,6 +5152,7 @@ async function renderGuildEditor(guildId, me) {
   if (wcData) addSidebarItem('welcome', ICON.welcome, 'Welcome & Goodbye', wcOn() ? 'on' : 'off');
   if (arData) addSidebarItem('autoresponse', ICON.autoresponse, 'Auto-Response', (arData.enabled && arData.entries.length) ? 'on' : 'off');
   if (amData) addSidebarItem('automod', ICON.automod, 'AutoMod', amOn() ? 'on' : 'off');
+  if (gwData) addSidebarItem('giveaways', ICON.giveaways, 'Giveaways', gwData.active.length ? 'on' : 'off');
   if (boostData) addSidebarItem('boost', ICON.boost, 'Boost Notifications', boostData.enabled ? 'on' : 'off');
   if (socData) addSidebarItem('notifications', ICON.notifications, 'Social Notifications', socOn() ? 'on' : 'off');
   sidebarNav.appendChild(el(`<div class="sidebar-divider"></div>`));
