@@ -2481,6 +2481,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .gw-count{ width:64px; background:var(--void); border:1px solid var(--line-2); border-radius:8px; padding:6px 8px; color:var(--ink); font-family:var(--font-ui); font-size:13.5px; outline:none; }
   .gw-count:focus{ border-color:var(--crimson); box-shadow:0 0 0 3px var(--accent-soft); }
   .gw-row .row-actions{ flex-wrap:wrap; justify-content:flex-end; }
+  .sp-author{ display:flex; align-items:center; gap:8px; margin-bottom:6px; font-size:13px; font-weight:600; color:#fff; overflow-wrap:anywhere; }
+  .sp-ava{ width:22px; height:22px; border-radius:50%; background:#4e5058; flex-shrink:0; }
+  .sp-title{ margin-bottom:8px; font-size:14.5px; font-weight:700; color:#00a8fc; overflow-wrap:anywhere; }
+  .sp-image{ width:100%; aspect-ratio:16/9; border-radius:6px; background:linear-gradient(135deg,#1c2541,#3a506b 60%,#5bc0be); }
+  .sp-btn-row{ margin-top:8px; }
+  .sp-btn{ display:inline-flex; align-items:center; padding:7px 14px; border-radius:5px; background:#4e5058; color:#fff; font-size:13px; font-weight:600; }
+  .wc-mention{ padding:0 2px; border-radius:3px; background:rgba(88,101,242,0.3); color:#c9cdfb; }
+  #socForm .wc-embed{ display:block; max-width:420px; }
+  #socForm .wc-preview{ max-width:520px; }
 </style>
 </head>
 <body>
@@ -4778,7 +4787,22 @@ async function renderGuildEditor(guildId, me) {
           </div></div>
         <div class="field"><label for="socMessage">Custom message (optional)</label>
           <textarea id="socMessage" rows="3" maxlength="500" placeholder="Leave empty to use the default message"></textarea>
-          <div class="soon-note">Placeholders: <span class="mono">{role}</span> <span class="mono">{channel}</span> <span class="mono">{title}</span> <span class="mono">{url}</span></div></div>
+          <div class="soon-note">Placeholders: <span class="mono">{role}</span> <span class="mono">{channel}</span> <span class="mono">{title}</span>. The card and the Watch button already carry the link.</div></div>
+        <div class="field"><label>Preview</label>
+          <div class="wc-preview"><div class="wc-msg">
+            <div class="wc-avatar"></div>
+            <div class="wc-msg-body">
+              <div class="wc-msg-head"><b>VALLENT EXS</b><span class="wc-app">APP</span></div>
+              <div class="wc-text" id="spText"></div>
+              <div class="wc-embed" id="spEmbed"><div class="wc-embed-main">
+                <div class="sp-author"><span class="sp-ava"></span><span id="spAuthor"></span></div>
+                <div class="sp-title" id="spTitle"></div>
+                <div class="sp-image"></div>
+                <div class="wc-embed-footer" id="spFoot"></div>
+              </div></div>
+              <div class="sp-btn-row"><span class="sp-btn" id="spBtn"></span></div>
+            </div>
+          </div></div></div>
         <div class="save-row" style="margin-top:6px;">
           <button class="btn btn-primary" id="socSave" type="button">Add account</button>
           <button class="btn btn-ghost" id="socCancel" type="button" hidden>Cancel</button>
@@ -4888,6 +4912,29 @@ async function renderGuildEditor(guildId, me) {
       socData = normalizeSoc(r.data); const warning = r.data.warning; const wasEdit = !!editingId; resetForm(); renderSocList();
       flash(status, warning || (wasEdit ? 'Saved.' : 'Added. The first check is a silent baseline — you’ll be notified about what happens next.'), warning ? null : true);
     };
+    // Live preview of the notification card (mirrors social_notify.build_message)
+    const NL = String.fromCharCode(10);
+    const PREVIEW_TEXT = { 'youtube:video': '{role}' + NL + '**{channel}** just uploaded a new video!', 'youtube:live': '{role}' + NL + '**{channel}** is live now!', 'tiktok:live': '{role}' + NL + '**{channel}** is live on TikTok!' };
+    function paintPreview() {
+      const tt = $('#socPlatform').value === 'tiktok';
+      const kind = tt ? 'live' : ($('#socKindVideo').checked ? 'video' : 'live');
+      const typed = $('#socAccount').value.trim().replace(/^@/, '').replace(/^https?:.*[/@]/, '');
+      const name = (editingId ? $('#socAccount').value : typed) || 'Channel name';
+      const roleOpt = $('#socRole').selectedOptions[0], roleName = $('#socRole').value && roleOpt ? roleOpt.textContent : '';
+      const mention = roleName ? `<span class="wc-mention">${escHtml(roleName)}</span>` : '';
+      let template = ($('#socMessage').value.trim() || PREVIEW_TEXT[(tt ? 'tiktok' : 'youtube') + ':' + kind]);
+      const title = kind === 'live' ? 'Your live title appears here' : 'Your next upload will look like this';
+      let html = escHtml(template).split('**').map((part, i) => i % 2 ? `<b>${part}</b>` : part).join('');
+      html = html.split('{channel}').join(escHtml(name)).split('{title}').join(escHtml(title)).split('{url}').join('link');
+      html = mention ? html.split('{role}').join(mention + (html.indexOf('{role}' + String.fromCharCode(10)) >= 0 ? '' : ' ')) : html.split('{role}' + String.fromCharCode(10)).join('').split('{role}').join('');
+      $('#spText').innerHTML = html;
+      $('#spEmbed').style.borderLeftColor = tt ? '#fe2c55' : '#ff0033';
+      $('#spAuthor').textContent = name; $('#spTitle').textContent = title;
+      $('#spFoot').textContent = tt ? '1,234 watching' : ''; $('#spFoot').hidden = !tt;
+      $('#spBtn').textContent = (kind === 'video' ? 'Watch Video' : 'Watch Stream') + ' ↗';
+    }
+    ['input', 'change'].forEach(ev => $('#socForm').addEventListener(ev, paintPreview));
+    paintPreview();
     syncNote(); syncForm(); renderSocList();
   }
 
