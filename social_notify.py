@@ -235,7 +235,8 @@ async def classify_videos(session, ids: list, api_key: Optional[str]) -> dict:
 
 def _yt_event(feed: dict, video: dict, kind: str) -> dict:
     return {"platform": "youtube", "kind": kind, "channel": feed["name"], "title": video["title"], "url": video["url"],
-            "thumbnail": video["thumbnail"], "video_id": video["id"]}
+            "thumbnail": video["thumbnail"], "video_id": video["id"],
+            "author_url": account_url("youtube", feed.get("channel_id") or "") if feed.get("channel_id") else "", "avatar": ""}
 
 
 def apply_youtube(state: dict, feed: dict, classes: dict, now: float):
@@ -416,7 +417,7 @@ def apply_tiktok(state: dict, room: Optional[dict], username: str, now: float):
         if st.get("init") and not was_live and (last_event is None or now - last_event >= TT_RENOTIFY_GAP):
             events.append({"platform": "tiktok", "kind": "live", "channel": room["nickname"] or username, "username": username,
                            "title": room["title"], "url": TT_LIVE_PAGE.format(user=username), "thumbnail": room["cover"],
-                           "avatar": room["avatar"], "viewers": room["viewers"]})
+                           "avatar": room["avatar"], "viewers": room["viewers"], "author_url": f"https://www.tiktok.com/@{username}"})
             st["last_event"] = now
         st.update(init=True, live=True, offline_streak=0, last_live_seen=now, room_id=room["room_id"])
         st.update(title=room["title"], viewers=room["viewers"])
@@ -468,46 +469,57 @@ async def peek_tiktok(session, username: str) -> str:
 
 
 # ══════════════════════════════════════════════════════════════════
-# MESSAGES
+# MESSAGES  — the notification is a "card": a short line (with the optional role ping), an embed with the channel
+# name, the title as a link and a big picture, and a link button underneath.
 # ══════════════════════════════════════════════════════════════════
 
 DEFAULT_TEMPLATES = {
-    ("youtube", "video"): "{role}**{channel}** just uploaded a new video!\n{url}",
-    ("youtube", "live"):  "{role}**{channel}** is live now!\n{url}",
-    ("tiktok", "live"):   "{role}**{channel}** is live on TikTok!",
+    ("youtube", "video"): "{role}\n**{channel}** just uploaded a new video!",
+    ("youtube", "live"):  "{role}\n**{channel}** is live now!",
+    ("tiktok", "live"):   "{role}\n**{channel}** is live on TikTok!",
 }
+BUTTON_LABELS = {("youtube", "video"): "Watch Video", ("youtube", "live"): "Watch Stream", ("tiktok", "live"): "Watch Stream"}
+BRAND_COLORS = {"youtube": 0xFF0033, "tiktok": 0xFE2C55}
 MAX_CUSTOM_MESSAGE = 500
 
 
 def sample_event(platform: str, kind: str, channel: str) -> dict:
     if platform == "youtube":
         return {"platform": "youtube", "kind": kind, "channel": channel, "title": "Your next upload will look like this",
-                "url": "https://www.youtube.com/", "thumbnail": "", "video_id": ""}
-    return {"platform": "tiktok", "kind": "live", "channel": channel, "username": channel, "title": "Live title appears here",
-            "url": "https://www.tiktok.com/", "thumbnail": "", "avatar": "", "viewers": 0}
+                "url": "https://www.youtube.com/", "thumbnail": "", "video_id": "", "author_url": "https://www.youtube.com/", "avatar": ""}
+    return {"platform": "tiktok", "kind": "live", "channel": channel, "username": channel, "title": "Your live title appears here",
+            "url": "https://www.tiktok.com/", "thumbnail": "", "avatar": "", "viewers": 0, "author_url": "https://www.tiktok.com/"}
+
+
+def render_text(template: str, event: dict, role_mention: str = "") -> str:
+    """Plain replace, never str.format, so a stray brace in a custom message can't raise.
+    A `{role}` that ends a line puts the ping on its own line (the default layout); anywhere else it is inline."""
+    if role_mention:
+        template = template.replace("{role}\n", role_mention + "\n").replace("{role}", role_mention + " ")
+    else:
+        template = template.replace("{role}\n", "").replace("{role}", "")
+    return (template.replace("{channel}", event["channel"])
+                    .replace("{title}", event.get("title", ""))
+                    .replace("{url}", event["url"]))
 
 
 def build_message(sub: dict, event: dict, role_mention: str = "", *, preview: bool = False):
-    """-> (content, embed|None). Plain replace, never str.format, so a stray brace can't raise."""
-    template = (sub.get("message") or "").strip() or DEFAULT_TEMPLATES[(event["platform"], event["kind"])]
-    if event["platform"] == "youtube" and "{url}" not in template:
-        template += "\n{url}"                      # the link is what makes Discord show the video player
-    content = (template.replace("{role}", (role_mention + " ") if role_mention else "")
-                       .replace("{channel}", event["channel"])
-                       .replace("{title}", event.get("title", ""))
-                       .replace("{url}", event["url"]))
+    """-> (content, embed, view). The link lives in the title and on the button, so no raw link is added to the text."""
+    key = (event["platform"], event["kind"])
+    template = (sub.get("message") or "").strip() or DEFAULT_TEMPLATES[key]
+    content = render_text(template, event, role_mention)
     if preview:
         content += "\n-# Test notification from the dashboard"
-    embed = None
-    if event["platform"] == "tiktok":
-        embed = discord.Embed(title=(event.get("title") or "Live now")[:256], url=event["url"],
-                              description="Tap to watch the live.", color=0xCF2A43)
-        embed.set_author(name=event["channel"][:256], icon_url=event.get("avatar") or None)
-        if event.get("thumbnail"):
-            embed.set_image(url=event["thumbnail"])
-        if event.get("viewers"):
-            embed.set_footer(text=f"{event['viewers']:,} watching")
-    return content[:1990], embed
+    embed = discord.Embed(title=(event.get("title") or ("Live now" if event["kind"] == "live" else "New video"))[:256],
+                          url=event["url"], color=BRAND_COLORS[event["platform"]])
+    embed.set_author(name=event["channel"][:256], url=event.get("author_url") or None, icon_url=event.get("avatar") or None)
+    if event.get("thumbnail"):
+        embed.set_image(url=event["thumbnail"])
+    if event.get("viewers"):
+        embed.set_footer(text=f"{event['viewers']:,} watching")
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(style=discord.ButtonStyle.link, label=BUTTON_LABELS[key], url=event["url"]))
+    return content[:1990], embed, view
 
 
 def account_url(platform: str, key: str) -> str:
