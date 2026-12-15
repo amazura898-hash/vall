@@ -4194,10 +4194,10 @@ async def _social_send(guild_id: int, sub: dict, event: dict, preview: bool = Fa
     if not isinstance(channel, discord.TextChannel):
         return "The notification channel no longer exists."
     role = guild.get_role(int(sub["role_id"])) if sub.get("role_id") else None
-    content, embed = social_notify.build_message(sub, event, role.mention if role else "", preview=preview)
+    content, embed, view = social_notify.build_message(sub, event, role.mention if role else "", preview=preview)
     allowed = discord.AllowedMentions(roles=[role] if role else False, users=False, everyone=False)
     try:
-        await channel.send(content=content, embed=embed, allowed_mentions=allowed)
+        await channel.send(content=content, embed=embed, view=view, allowed_mentions=allowed)
     except discord.Forbidden:
         return f"I can't send messages in #{channel.name}."
     except discord.HTTPException as exc:
